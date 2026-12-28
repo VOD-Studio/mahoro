@@ -1,7 +1,7 @@
 use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures_util::FutureExt;
 use mahoro_common::metadata::InboundType;
@@ -47,6 +47,7 @@ struct Owner {
     tasks: TaskTracker,
     stop: CancellationToken,
     failed: AtomicBool,
+    accept_error: OnceLock<io::ErrorKind>,
 }
 
 tokio::task_local! {
@@ -87,6 +88,9 @@ impl Owner {
         if self.failed.load(Ordering::Acquire) {
             return Err(io::Error::other("listener worker panicked"));
         }
+        if let Some(&kind) = self.accept_error.get() {
+            return Err(io::Error::new(kind, "TCP listener accept failed"));
+        }
         Ok(())
     }
 }
@@ -94,6 +98,14 @@ impl Owner {
 // Tokio 不把 task_local 传给新任务。只有受管理的服务才继承宿主的所有权。
 pub(crate) fn managed() -> bool {
     CURRENT.try_with(|_| ()).is_ok()
+}
+
+// Group-owned runtime tasks return (), so preserve a terminal accept failure
+// for close() without stopping unrelated listeners or leaking their names.
+pub(crate) fn record_accept_error(kind: io::ErrorKind) {
+    let _ = CURRENT.try_with(|owner| {
+        owner.accept_error.get_or_init(|| kind);
+    });
 }
 
 pub(crate) fn owned<F: Future<Output = ()>>(service: F) -> impl Future<Output = ()> {

@@ -251,8 +251,9 @@ impl SocksListener {
     /// Runs the accept loop, auto-detecting SOCKS4 (`0x04`) vs SOCKS5 (`0x05`) on the first byte.
     pub async fn serve(self) -> io::Result<()> {
         let tcp = async {
+            let mut listener = mahoro_net::listener::TcpAcceptor::new(self.listener);
             loop {
-                let (stream, peer) = match self.listener.accept().await {
+                let (stream, peer) = match listener.accept().await {
                     Ok(connection) => connection,
                     Err(error) => return Err::<(), _>(error),
                 };

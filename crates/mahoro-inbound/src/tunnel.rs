@@ -8,7 +8,7 @@ use std::time::Duration;
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_core::config::RawConfig;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_net::listener::{configure_accepted_tcp, original_tcp_destination};
+use mahoro_net::listener::{TcpAcceptor, configure_accepted_tcp, original_tcp_destination};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -167,6 +167,7 @@ pub(crate) async fn serve_tcp_with(
     current: impl Fn(&TcpStream, bool) -> Arc<Tunnel>,
 ) -> io::Result<()> {
     let listen_address = listener.local_addr()?;
+    let mut listener = TcpAcceptor::new(listener);
     crate::listener::serve(async {
         loop {
             let (stream, peer) = listener.accept().await?;

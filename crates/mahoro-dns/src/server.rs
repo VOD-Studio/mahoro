@@ -12,6 +12,7 @@ use hickory_proto::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError,
 };
 use mahoro_common::buffer_pool::PooledBuffer;
+use mahoro_net::listener::TcpAcceptor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
@@ -110,6 +111,7 @@ pub async fn serve_tcp_until(
     resolver: impl Fn() -> Arc<DnsResolver> + Clone + Send + 'static,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let mut listener = TcpAcceptor::new(listener);
     let mut clients = JoinSet::new();
     let result = tokio::select! {
         biased;

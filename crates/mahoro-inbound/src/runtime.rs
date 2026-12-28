@@ -11,7 +11,7 @@ use mahoro_core::config::{
 use mahoro_core::tunnel::Tunnel;
 use mahoro_dns::server;
 use mahoro_net::auth::AuthStore;
-use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
+use mahoro_net::listener::{TcpAcceptor, TcpListenOptions, bind_tcp_listener};
 use mahoro_net::transparent;
 use mahoro_rules::cidr::{IpPrefix, IpRange};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -343,6 +343,7 @@ impl BoundListener {
                         live.tunnel
                     })
                     .await
+                    .inspect_err(|error| crate::listener::record_accept_error(error.kind()))
                 }
                 BoundListener::Udp(socket) => {
                     tunnel_inbound::serve_udp(socket, target, || live().tunnel, udp_sessions).await
@@ -363,13 +364,14 @@ fn listener_task(
 ) -> JoinHandle<()> {
     let listener_config = live().access.keep_alive;
     crate::listener::start_service(async move {
+        let mut listener = TcpAcceptor::new(listener);
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(connection) => connection,
                 Err(err) => {
                     daemon_error!("listener {address}: {err}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
+                    crate::listener::record_accept_error(err.kind());
+                    return;
                 }
             };
             let live = live();
@@ -665,7 +667,8 @@ impl Drop for TunnelListeners {
 #[derive(Default)]
 pub struct DnsListeners {
     address: String,
-    tasks: Vec<JoinHandle<()>>,
+    tcp: Option<JoinHandle<()>>,
+    udp: Option<JoinHandle<()>>,
 }
 
 impl DnsListeners {
@@ -673,7 +676,7 @@ impl DnsListeners {
         if config.dns.enable && config.dns.listen == self.address {
             return;
         }
-        for task in self.tasks.drain(..) {
+        for task in [self.tcp.take(), self.udp.take()].into_iter().flatten() {
             task.abort();
             let _ = task.await;
         }
@@ -683,7 +686,13 @@ impl DnsListeners {
     pub async fn update(&mut self, config: &RawConfig, live: Live) {
         self.release_changed(config).await;
         let address = &config.dns.listen;
-        if !config.dns.enable || address.is_empty() || !self.address.is_empty() {
+        if !config.dns.enable || address.is_empty() {
+            return;
+        }
+        // Preserve partial initial binds, but let a reload replace a TCP task
+        // that failed after startup without interrupting the UDP listener.
+        let repair_tcp = !self.address.is_empty();
+        if repair_tcp && !self.tcp.as_ref().is_some_and(JoinHandle::is_finished) {
             return;
         }
         let Some((_, port)) = split_tunnel_address(address) else {
@@ -697,6 +706,9 @@ impl DnsListeners {
         // spelling, even when only one network was successfully bound.
         self.address.clone_from(address);
         for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            if repair_tcp && transport == ListenerTransport::Udp {
+                continue;
+            }
             let listener = match bind_endpoint(
                 address,
                 transport,
@@ -720,7 +732,7 @@ impl DnsListeners {
             }
             let address = address.clone();
             let live = live.clone();
-            self.tasks.push(tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let resolver = move || live().tunnel.resolver().clone();
                 let result = match listener {
                     BoundListener::Tcp(listener) => server::serve_tcp(listener, resolver).await,
@@ -729,14 +741,18 @@ impl DnsListeners {
                 if let Err(error) = result {
                     daemon_error!("DNS listener {address}: {error}");
                 }
-            }));
+            });
+            match transport {
+                ListenerTransport::Tcp => self.tcp = Some(task),
+                ListenerTransport::Udp => self.udp = Some(task),
+            }
         }
     }
 }
 
 impl Drop for DnsListeners {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in [&self.tcp, &self.udp].into_iter().flatten() {
             task.abort();
         }
     }

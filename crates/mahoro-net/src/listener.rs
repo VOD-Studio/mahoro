@@ -1,10 +1,12 @@
 //! Listener binding and socket options.
 
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::{Instant, sleep_until};
 
 #[cfg(any(
     target_os = "linux",
@@ -15,6 +17,105 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use crate::sockopt::set_tcp_option;
 
 const LISTEN_BACKLOG: i32 = 1024;
+const MAX_ACCEPT_RETRIES: u8 = 32;
+
+/// Keeps the socket and the retry deadline together. A competing `select!` arm
+/// (e.g. a completed client) may drop an accept future but must not skip its
+/// backoff or reset its retry budget. Dropping the acceptor cancels both.
+pub struct TcpAcceptor {
+    listener: TcpListener,
+    retries: u8,
+    retry_at: Option<Instant>,
+}
+
+impl TcpAcceptor {
+    pub fn new(listener: TcpListener) -> Self {
+        Self {
+            listener,
+            retries: 0,
+            retry_at: None,
+        }
+    }
+
+    pub async fn accept(&mut self) -> io::Result<(TcpStream, SocketAddr)> {
+        self.accept_with(TcpListener::accept, sleep_until).await
+    }
+
+    async fn accept_with<W: Future<Output = ()>>(
+        &mut self,
+        mut accept: impl AsyncFnMut(&TcpListener) -> io::Result<(TcpStream, SocketAddr)>,
+        mut wait: impl FnMut(Instant) -> W,
+    ) -> io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            if let Some(deadline) = self.retry_at {
+                wait(deadline).await;
+                self.retry_at = None;
+            }
+            let error = match accept(&self.listener).await {
+                Ok(connection) => {
+                    self.retries = 0;
+                    return Ok(connection);
+                }
+                Err(error) => error,
+            };
+            if self.retries == MAX_ACCEPT_RETRIES || !temporary_accept_error(&error) {
+                return Err(error);
+            }
+            let delay = Duration::from_millis((10 << self.retries.min(7)).min(1000));
+            self.retries += 1;
+            self.retry_at = Some(Instant::now() + delay);
+            if self.retries.is_power_of_two() {
+                // Don't expose configured names or paths in embedded hosts.
+                let _ = writeln!(
+                    io::stderr(),
+                    "TCP accept failed: {error}; retry {}/{MAX_ACCEPT_RETRIES} in {delay:?}",
+                    self.retries
+                );
+            }
+        }
+    }
+}
+
+fn temporary_accept_error(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+
+    if matches!(
+        error.kind(),
+        Interrupted
+            | WouldBlock
+            | ConnectionAborted
+            | ConnectionReset
+            | ConnectionRefused
+            | TimedOut
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+            | OutOfMemory
+    ) {
+        return true;
+    }
+    match error.raw_os_error() {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd"
+        ))]
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS) => true,
+        // Linux can return pending network errors from the *new* socket.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(
+            libc::EPROTO | libc::ENOPROTOOPT | libc::ENONET | libc::EHOSTDOWN | libc::EOPNOTSUPP,
+        ) => true,
+        #[cfg(windows)]
+        Some(code) => {
+            use windows_sys::Win32::Networking::WinSock::*;
+            matches!(code, WSAEMFILE | WSAENOBUFS | WSAENETRESET | WSAEHOSTDOWN)
+        }
+        _ => false,
+    }
+}
 
 /// Lets compatible peers share an already-bound UDP listener address.
 pub fn configure_udp_listener_reuse(socket: &UdpSocket) -> io::Result<()> {
@@ -94,8 +195,6 @@ pub(crate) fn configure_tcp_keepalive(
     idle: i32,
     interval: i32,
 ) {
-    use std::time::Duration;
-
     use crate::dialer::{DEFAULT_KEEPALIVE_IDLE, DEFAULT_KEEPALIVE_INTERVAL};
 
     if disable_keepalive || cfg!(target_os = "android") {
@@ -259,6 +358,100 @@ fn before_listen_fast_open(_: &Socket) -> io::Result<()> {
 #[cfg(all(test, any(target_os = "linux", target_os = "openbsd")))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn tcp_accept_recovers_on_same_socket_and_renews_budget() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut acceptor = TcpAcceptor::new(listener);
+        for code in [libc::EMFILE, libc::ECONNABORTED] {
+            let client = TcpStream::connect(address).await?;
+            let mut errors = MAX_ACCEPT_RETRIES;
+            let (stream, peer) = acceptor
+                .accept_with(
+                    async |listener| {
+                        if errors != 0 {
+                            errors -= 1;
+                            return Err(io::Error::from_raw_os_error(code));
+                        }
+                        listener.accept().await
+                    },
+                    |_| std::future::ready(()),
+                )
+                .await?;
+            assert_eq!(peer, client.local_addr()?);
+            assert_eq!(stream.local_addr()?, address);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_bounds_persistent_failures_and_propagates_fatal_errors() -> io::Result<()> {
+        for (code, retries) in [(libc::EMFILE, 32), (libc::EBADF, 0)] {
+            let mut acceptor = TcpAcceptor::new(TcpListener::bind("127.0.0.1:0").await?);
+            let attempts = Cell::new(0);
+            let waits = Cell::new(0);
+            let started = Cell::new(Instant::now());
+            let error = acceptor
+                .accept_with(
+                    async |_| {
+                        assert_eq!(attempts.get(), waits.get());
+                        assert!(attempts.get() <= retries);
+                        attempts.set(attempts.get() + 1);
+                        started.set(Instant::now());
+                        Err(io::Error::from_raw_os_error(code))
+                    },
+                    |deadline| {
+                        let minimum = [10, 20, 40, 80, 160, 320, 640]
+                            .get(waits.get())
+                            .copied()
+                            .unwrap_or(1000);
+                        assert!(deadline >= started.get() + Duration::from_millis(minimum));
+                        waits.set(waits.get() + 1);
+                        std::future::ready(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(waits.get(), retries);
+            assert_eq!(attempts.get(), retries + 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_cancellation_keeps_deadline_until_listener_is_dropped() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut acceptor = TcpAcceptor::new(listener);
+        let mut attempts = 0;
+        let mut deadlines = Vec::new();
+        // Simulate repeated client completions winning the DNS select, then
+        // shutdown. Nothing may retry early or retain the socket after drop.
+        for _ in 0..3 {
+            tokio::select! {
+                biased;
+                result = acceptor.accept_with(
+                    async |_| {
+                        attempts += 1;
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    },
+                    |deadline| {
+                        deadlines.push(deadline);
+                        std::future::pending()
+                    },
+                ) => panic!("unexpected completion: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(deadlines, [deadlines[0]; 3]);
+        drop(acceptor);
+        let _rebound = TcpListener::bind(address).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn accepted_tcp_applies_no_delay_and_keepalive_parameters() -> io::Result<()> {
@@ -272,8 +465,6 @@ mod tests {
         assert!(socket.keepalive()?);
         #[cfg(target_os = "linux")]
         {
-            use std::time::Duration;
-
             assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(29));
             assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(17));
             assert_eq!(socket.tcp_keepalive_retries()?, 9);

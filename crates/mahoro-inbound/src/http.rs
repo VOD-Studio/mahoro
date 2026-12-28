@@ -467,9 +467,10 @@ impl HttpListener {
 
     /// Runs the accept loop until the listener is dropped or cancelled.
     pub async fn serve(self) -> io::Result<()> {
+        let mut listener = mahoro_net::listener::TcpAcceptor::new(self.listener);
         crate::listener::serve(async {
             loop {
-                let (stream, peer) = self.listener.accept().await?;
+                let (stream, peer) = listener.accept().await?;
                 let tunnel = Arc::clone(&self.tunnel);
                 let auth = self.auth.clone();
                 let local_addr = self.local_addr;

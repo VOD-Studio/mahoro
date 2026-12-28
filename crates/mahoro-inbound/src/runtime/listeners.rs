@@ -115,7 +115,11 @@ impl ListenerChanges {
                     transport: ListenerTransport::Udp,
                     ..tcp
                 };
-                let active = |key| tasks.get(&key).is_some_and(|task| task.kind == kind);
+                let active = |key| {
+                    tasks
+                        .get(&key)
+                        .is_some_and(|task| task.kind == kind && !task.task.is_finished())
+                };
                 if active(tcp) && (!kind.serves_udp() || udp.optional_udp() || active(udp)) {
                     continue;
                 }
@@ -357,6 +361,78 @@ mod tests {
             listener.task.abort();
             let _ = listener.task.await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_accept_fatal_error_reaches_managed_close() -> io::Result<()> {
+        use super::super::{Access, Snapshot, listener_task};
+        use crate::listener::ListenerHandle;
+        use mahoro_core::tunnel::Tunnel;
+        use std::net::Shutdown;
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        // Linux wakes accept with EINVAL when a listening socket is shut down.
+        socket2::SockRef::from(&listener).shutdown(Shutdown::Both)?;
+        let raw = RawConfig::default();
+        let access = Arc::new(Access::new(&raw).unwrap());
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let live: Live = Arc::new(move || Snapshot {
+            access: access.clone(),
+            tunnel: tunnel.clone(),
+        });
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        let owner = ListenerHandle::start(async move {
+            listener_task(listener, address, Inbound::Http, live).await?;
+            done.send(()).unwrap();
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(2), stopped)
+            .await?
+            .unwrap();
+        assert_eq!(
+            owner.close().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _rebound = TcpListener::bind(address).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_dns_reload_repairs_only_the_failed_transport() -> io::Result<()> {
+        use super::super::{Access, DnsListeners, Snapshot};
+        use mahoro_core::tunnel::Tunnel;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let mut raw = RawConfig::default();
+        let access = Arc::new(Access::new(&raw).unwrap());
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let live: Live = Arc::new(move || Snapshot {
+            access: access.clone(),
+            tunnel: tunnel.clone(),
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        raw.dns.enable = true;
+        raw.dns.listen = address.to_string();
+        let mut dns = DnsListeners::default();
+        drop(listener);
+        dns.update(&raw, live.clone()).await;
+        let udp = dns.udp.as_ref().unwrap().id();
+        let tcp = dns.tcp.as_mut().unwrap();
+        tcp.abort();
+        assert!(tcp.await.unwrap_err().is_cancelled());
+
+        dns.update(&raw, live).await;
+        let _client = TcpStream::connect(address).await?;
+        assert_eq!(dns.udp.as_ref().unwrap().id(), udp);
+        raw.dns.enable = false;
+        dns.release_changed(&raw).await;
+        let _rebound = TcpListener::bind(address).await?;
+        Ok(())
     }
 
     #[tokio::test]

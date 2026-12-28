@@ -41,6 +41,7 @@ use mahoro_core::config::{
 };
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
+use mahoro_net::listener::TcpAcceptor;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
 use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
@@ -192,7 +193,7 @@ impl GlobalShadowsocks {
 
     pub async fn update(&mut self, value: &str, live: Live, shared_sessions: &SocksUdpSessions) {
         let desired = GlobalShadowsocksConfig::parse(value);
-        if desired == self.config {
+        if desired == self.config && self.listeners.try_join_next().is_none() {
             return;
         }
         self.listeners.shutdown().await;
@@ -269,7 +270,7 @@ impl GlobalVmess {
 
     pub async fn update(&mut self, value: &str, live: Live) {
         let desired = GlobalVmessConfig::parse(value);
-        if desired == self.config {
+        if desired == self.config && self.listeners.try_join_next().is_none() {
             return;
         }
         self.listeners.shutdown().await;
@@ -1128,19 +1129,20 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
 }
 
 async fn next_connection(
-    listener: &TcpListener,
+    listener: &mut TcpAcceptor,
     name: &str,
-) -> (TcpStream, SocketAddr, SocketAddr) {
+) -> Option<(TcpStream, SocketAddr, SocketAddr)> {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 if let Ok(local) = stream.local_addr() {
-                    return (stream, peer, local);
+                    return Some((stream, peer, local));
                 }
             }
             Err(error) => {
                 daemon_error!("Listener {name} accept err: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                crate::listener::record_accept_error(error.kind());
+                return None;
             }
         }
     }
@@ -1151,8 +1153,8 @@ async fn serve_global_shadowsocks_tcp(
     service: Arc<ShadowsocksService>,
     live: Live,
 ) {
-    loop {
-        let (stream, peer, local) = next_connection(&listener, GLOBAL_SS_NAME).await;
+    let mut listener = TcpAcceptor::new(listener);
+    while let Some((stream, peer, local)) = next_connection(&mut listener, GLOBAL_SS_NAME).await {
         let service = service.clone();
         let tunnel = live().tunnel;
         crate::listener::accept(&tunnel.clone(), InboundType::Shadowsocks, async move {
@@ -1165,8 +1167,9 @@ async fn serve_global_shadowsocks_tcp(
 }
 
 async fn serve_global_vmess(listener: TcpListener, service: Arc<VmessService>, live: Live) {
-    loop {
-        let (stream, peer, local) = next_connection(&listener, GLOBAL_VMESS_NAME).await;
+    let mut listener = TcpAcceptor::new(listener);
+    while let Some((stream, peer, local)) = next_connection(&mut listener, GLOBAL_VMESS_NAME).await
+    {
         let service = service.clone();
         let tunnel = live().tunnel;
         crate::listener::accept(&tunnel.clone(), InboundType::Vmess, async move {
@@ -1196,6 +1199,7 @@ async fn serve(
         .then(|| watch::channel(()))
         .unzip();
     let managed = stop.is_some();
+    let mut listener = TcpAcceptor::new(listener);
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -1204,7 +1208,8 @@ async fn serve(
                     let _ = stop.await;
                 }
             }, if managed => break,
-            (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
+            incoming = next_connection(&mut listener, &config.listener.name) => {
+                let Some((stream, peer, local)) = incoming else { break };
                 let current = live();
                 if matches!(auth, Authentication::Global) && !current.access.accepts(peer.ip()) {
                     continue;
@@ -1375,11 +1380,13 @@ async fn serve_mekya(
     tls: Option<tls::Acceptor>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let mut listener = TcpAcceptor::new(listener);
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
-            (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
+            incoming = next_connection(&mut listener, &config.listener.name) => {
+                let Some((stream, peer, local)) = incoming else { break };
                 let current = live();
                 let connection = ProxyConnection::new(peer, local, None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());

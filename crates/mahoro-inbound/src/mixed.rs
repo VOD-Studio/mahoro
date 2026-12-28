@@ -63,8 +63,9 @@ impl MixedListener {
     /// Runs the accept loop, peeking byte 0 to route `0x04` -> SOCKS4, `0x05` -> SOCKS5, else HTTP.
     pub async fn serve(self) -> io::Result<()> {
         let tcp = async {
+            let mut listener = mahoro_net::listener::TcpAcceptor::new(self.listener);
             loop {
-                let (stream, peer) = match self.listener.accept().await {
+                let (stream, peer) = match listener.accept().await {
                     Ok(connection) => connection,
                     Err(error) => return Err::<(), _>(error),
                 };

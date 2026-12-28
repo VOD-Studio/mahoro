@@ -39,10 +39,12 @@ pub(super) async fn serve(
     acceptor: Option<Acceptor>,
     mut closing: oneshot::Receiver<()>,
 ) {
+    let mut listener = mahoro_net::listener::TcpAcceptor::new(listener);
     loop {
         tokio::select! {
             _ = &mut closing => break,
-            (stream, peer, _) = next_connection(&listener, &name) => {
+            incoming = next_connection(&mut listener, &name) => {
+                let Some((stream, peer, _)) = incoming else { break };
                 let (realm, acceptor) = (realm.clone(), acceptor.clone());
                 // Accepted HTTP connections can continue using the previous service after rebind.
                 crate::listener::accept(&live().tunnel, mahoro_common::metadata::InboundType::Http, async move {
