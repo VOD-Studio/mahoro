@@ -479,7 +479,14 @@ impl Tunnel {
                     first
                 } else {
                     let Some(packet) = (match buffered.next() {
-                        Some(packet) => Some(packet),
+                        Some(packet) => {
+                            // IntoIter keeps the sniff queue allocation even
+                            // when empty. Release it before the last send.
+                            if buffered.len() == 0 {
+                                buffered = Default::default();
+                            }
+                            Some(packet)
+                        }
                         None => packets.recv().await,
                     }) else {
                         break;

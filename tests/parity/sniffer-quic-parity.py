@@ -10,6 +10,7 @@ import runpy
 import socket
 import socketserver
 import subprocess
+import tempfile
 import time
 
 
@@ -37,12 +38,16 @@ def quic_packets():
     }
 
 
-def exchange(ctl, mixed, port, chunks, original, destination, rule, *, incomplete=False, fragmented=False):
+def exchange(ctl, mixed, port, chunks, original, destination, rule, *, incomplete=False, fragmented=False,
+             keep_open=None):
     with ExitStack() as stack:
-        client = socks["start_client"](stack, seconds=5)
+        client = socks["start_client"](keep_open if keep_open is not None else stack, seconds=5)
         header = b"\0\0\0" + socks["target"](original, port)
         started = time.monotonic()
         for index, chunk in enumerate(chunks):
+            if index and keep_open is not None:
+                # Exercise replay, not the dispatcher's overload policy.
+                time.sleep(0.001)
             if index and fragmented:
                 # The outbound must be chosen only after the ClientHello is available.
                 client.settimeout(0.04)
@@ -62,8 +67,62 @@ def exchange(ctl, mixed, port, chunks, original, destination, rule, *, incomplet
             assert wire == expected + chunk, (wire[:14].hex(), expected.hex())
         if incomplete:
             assert 2.5 <= time.monotonic() - started < 4.8
+        if keep_open is not None:
+            client.sendto(header + b"after replay", (LOOPBACK, mixed))
+            assert client.recvfrom(128) == (expected + b"after replay", (LOOPBACK, mixed))
         entry = socks["connection"](ctl, client)
         assert entry["rulePayload"] == rule, entry
+        return entry["id"]
+
+
+def retention(binary, port, packets):
+    bench = runpy.run_path(str(Path(__file__).with_name("benchmark-connection-memory.py")))
+    ctl, mixed = controller["free_ports"](2)
+    config = {"mixed-port": mixed, "log-level": "warning", "find-process-mode": "off",
+              "hosts": {DOMAIN: OTHER}, "sniffer": {"enable": True, "sniff": {"QUIC": {"ports": [port]}}},
+              "rules": [f"DOMAIN,{DOMAIN},DIRECT", "MATCH,DIRECT"]}
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        probe = bench["probe"]
+        counter = stack.enter_context(probe["measure"](probe["build"](tmp)))
+        _, proc = stack.enter_context(controller["daemon"](
+            binary, json.dumps(config), ctl, mixed, env=counter.env, with_process=True))
+        ids = set()
+
+        def sample():
+            code, _, data = controller["request"](ctl, "GET", "/connections")
+            assert code == 200 and {c["id"] for c in data["connections"] or []} == ids
+            time.sleep(0.05)  # Exclude the controller request from live heap.
+            return bench["sample"](proc.pid, counter)
+
+        def open_flow(chunks):
+            tracker = exchange(ctl, mixed, port, chunks, LOOPBACK, OTHER, DOMAIN, keep_open=stack)
+            assert tracker not in ids
+            ids.add(tracker)
+
+        idle = sample()
+        open_flow(packets["split"])
+        warm = sample()
+        count = 12
+        for _ in range(count):
+            open_flow(packets["v1"])
+        plain = sample()
+        # Duplicate partial Initials model retransmissions before the final fragment.
+        head, tail = packets["split"]
+        for _ in range(count):
+            open_flow([head] * 72 + [tail])
+        replayed = sample()
+        assert replayed["socket_fds"] == idle["socket_fds"] + len(ids)
+        assert controller["request"](ctl, "DELETE", "/connections")[0] == 204
+        ids.clear()
+        drained = sample()
+        assert drained["socket_fds"] == idle["socket_fds"]
+        heap = "live_usable_bytes"
+        plain_cost = (plain[heap] - warm[heap]) / count
+        replay_cost = (replayed[heap] - plain[heap]) / count
+        print(f"{binary}: live bytes/flow single={plain_cost:.0f}, replay={replay_cost:.0f}, "
+              f"drained sockets={drained['socket_fds']}", flush=True)
+        assert replay_cost <= plain_cost + 4096, "exhausted QUIC replay storage retained by live flows"
 
 
 def verify(binary, port, packets):
@@ -114,7 +173,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--retention", action="store_true", help="compare idle heap after replay on Linux/glibc")
     args = parser.parse_args()
+    if args.retention and (not args.build or not __debug__):
+        parser.error("--retention needs a build and assertions enabled")
     packets = quic_packets()
     with ExitStack() as stack:
         serving = controller["serving"]
@@ -123,6 +185,8 @@ def main():
         for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), port, packets)
+        if args.retention:
+            retention(str(Path(args.build).resolve()), port, packets)
 
 
 if __name__ == "__main__":

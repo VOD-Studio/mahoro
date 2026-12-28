@@ -349,6 +349,11 @@ unshare -Urn sh -ec 'ip link set lo up; exec "$@"' sh \
   python3 -B tests/parity/udp-destination-pressure.py --build "$CAND"
 ```
 
+Use `sniffer-quic-parity.py --build "$CAND" --retention` in the same namespace
+to compare live UDP sessions after a single QUIC Initial and after a fragmented
+flight with retransmissions. It requires Linux/glibc, Go and a C compiler and
+checks replay order, continued forwarding and final socket cleanup.
+
 The Linux TPROXY check needs `ip`, `nft`, glibc and a C compiler. It uses
 one UDP association and 256 origin ports, including empty packets. Each
 established endpoint must survive listener replacement without retaining
