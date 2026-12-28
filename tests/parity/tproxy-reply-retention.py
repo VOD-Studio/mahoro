@@ -20,10 +20,7 @@ COUNT = 256
 FIRST = 32000
 
 
-def exercise(args, stack, output):
-    stack.enter_context(proxy["isolated_origins"]())
-    tmp = stack.enter_context(tempfile.TemporaryDirectory())
-    counter = stack.enter_context(bench["probe"]["measure"](bench["probe"]["build"](tmp)))
+def origin_flow(stack, binary, count, env, *, pass_fds=(), trace=False):
     ctl, mixed, port, new_port = proxy["free_ports"](4)
     peer, client = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(2)]
     peer.bind((proxy["LOOPBACK"], 0))
@@ -34,14 +31,24 @@ def exercise(args, stack, output):
               "listeners": [{"type": "tproxy", "name": "Local", "port": port, "udp": True}],
               "proxies": [{"name": "Echo", "type": "ss", "cipher": "none", "server": proxy["LOOPBACK"],
                            "port": peer.getsockname()[1], "udp": True, "password": "test"}], "rules": ["MATCH,Echo"]}
-    _, proc = stack.enter_context(proxy["daemon"](args.build.resolve(), json.dumps(config), ctl, mixed,
-                                                  env=counter.env, with_process=True))
+    if trace:
+        config["connection-trace"] = {"enable": True}
+    home, proc = stack.enter_context(proxy["daemon"](binary.resolve(), json.dumps(config), ctl, mixed,
+                                                     env=env, pass_fds=pass_fds, with_process=True))
     remote = proxy["ORIGIN_ADDRS"][0]
-    match = f"ip daddr {remote} udp sport {client.getsockname()[1]} udp dport {FIRST}-{FIRST + COUNT - 1}"
+    match = f"ip daddr {remote} udp sport {client.getsockname()[1]} udp dport {FIRST}-{FIRST + count - 1}"
     mark = proxy["MARK"]
     proxy["redir"]["nft"](f"add rule inet mahoro_tproxy output {match} meta mark set {mark}\n"
                           f'add rule inet mahoro_tproxy input_hook iifname "lo" meta mark {mark} '
                           f"{match} tproxy ip to :{port} accept")
+    return home, proc, ctl, peer, client, remote, config, port, new_port
+
+
+def exercise(args, stack, output):
+    stack.enter_context(proxy["isolated_origins"]())
+    tmp = stack.enter_context(tempfile.TemporaryDirectory())
+    counter = stack.enter_context(bench["probe"]["measure"](bench["probe"]["build"](tmp)))
+    _, proc, ctl, peer, client, remote, config, port, new_port = origin_flow(stack, args.build, COUNT, counter.env)
     start = time.monotonic()
     exchanges = total = 0
 

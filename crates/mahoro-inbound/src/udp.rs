@@ -773,6 +773,11 @@ impl WriteBack {
         if let Some(socket) = state.sockets.get(&origin) {
             return Ok(socket.clone());
         }
+        // Grow the route table before opening an FD or spawning its reader.
+        state
+            .sockets
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         let socket = Arc::new(transparent::connect_reply(origin, peer)?);
         let reader = socket.clone();
         let packets = self.packets.clone();
