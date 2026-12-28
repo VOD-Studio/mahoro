@@ -2,25 +2,23 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::config::NamedVmessUser;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::packetaddr::MAGIC_ADDRESS;
 use mahoro_transport::sing_mux::{MuxOptions, MuxStream};
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::vmess::{
     CMD_MUX, CMD_TCP, CMD_UDP, VmessDatagramMode, VmessDatagrams, VmessServer, VmessStream,
 };
-use tokio::sync::mpsc;
 
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{
     DatagramInput, relay_sing_tcp_with_routes, relay_vmess_mux_with_routes, route_datagrams,
 };
+use crate::udp::framed_replies;
 use crate::web_upgrade;
 use crate::{CurrentTunnel, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
@@ -195,16 +193,14 @@ async fn relay_udp<IO: MuxStream>(
     } else {
         VmessDatagrams::fixed(stream, target)
     };
-    let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-    let send = async {
-        while let Some((source, payload)) = received.recv().await {
-            datagrams.send_to(&payload, source).await?;
-        }
+    let datagrams = &datagrams;
+    let (replies, send) = framed_replies!(|source, payload| {
+        datagrams.send_to(&payload, source).await?;
         Ok(())
-    };
+    });
     tokio::select! {
         result = send => result,
-        result = route_datagrams(VmessUdpInput(&datagrams), metadata, tunnel, replies) => result,
+        result = route_datagrams(VmessUdpInput(datagrams), metadata, tunnel, replies) => result,
     }
 }
 

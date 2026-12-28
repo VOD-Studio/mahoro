@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::packet_stream::{PacketMode, UdpReader};
 use mahoro_transport::sing_mux::{self, MuxOptions, MuxStream, ReplyStream, StreamRequest};
 use mahoro_transport::smux;
@@ -26,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
-use crate::udp::FramedIngress;
+use crate::udp::{FramedIngress, framed_replies};
 use crate::web_upgrade;
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanHttpOptions};
@@ -415,14 +414,8 @@ async fn relay_vmess_child(
         }
         vmess_mux::Child::Udp(reader, writer) => {
             metadata.network = Network::Udp;
-            let (replies, mut received) =
-                mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-            let send = async {
-                while let Some((source, payload)) = received.recv().await {
-                    writer.send(source, payload).await?;
-                }
-                Ok(())
-            };
+            let (replies, send) =
+                framed_replies!(|source, payload| writer.send(source, payload).await);
             tokio::select! {
                 result = send => result,
                 result = route_datagrams_current(reader, metadata, || mux.datagram_tunnel(&tunnel), replies) => result,
@@ -532,20 +525,17 @@ async fn relay_datagrams_current<'a>(
         reader,
         buffer: vec![0; max_payload],
     };
-    let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-    let send = async {
-        while let Some((source, payload)) = received.recv().await {
-            let target = SocksAddr::from_socket_addr(source);
-            match &format {
-                DatagramFormat::Trojan => {
-                    trojan::write_udp_packet(&mut writer, &target, &payload).await?;
-                }
-                DatagramFormat::Framed(mode) => mode.write(&mut writer, &target, &payload).await?,
+    let format = &format;
+    let (replies, send) = framed_replies!(|source, payload| {
+        let target = SocksAddr::from_socket_addr(source);
+        match format {
+            DatagramFormat::Trojan => {
+                trojan::write_udp_packet(&mut writer, &target, &payload).await?;
             }
-            writer.flush().await?;
+            DatagramFormat::Framed(mode) => mode.write(&mut writer, &target, &payload).await?,
         }
-        Ok(())
-    };
+        writer.flush().await
+    });
     tokio::select! {
         result = send => result,
         result = route_datagrams_current(input, metadata, current_tunnel, replies) => result,

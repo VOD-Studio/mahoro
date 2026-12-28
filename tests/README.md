@@ -328,6 +328,16 @@ the full duration and drain passed without missed ticks or detected suspension;
 Latency includes the local echo endpoints and scheduler. The offered rate is
 fixed, not a throughput benchmark.
 
+To check a client that stops reading UDP-over-TCP replies, run the following
+Linux regression. It keeps a second association active, checks that the
+blocked one is released after a real 60-second write timeout and opens a
+fresh carrier on the same daemon.
+
+```sh
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/udp-stalled-reader.py --build "$CAND"
+```
+
 For retained state under changing inputs, use the same isolated namespace:
 
 ```sh

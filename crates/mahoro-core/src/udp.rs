@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::future::{Future, pending};
+use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use mahoro_common::buffer_pool::PooledBuffer;
@@ -50,6 +51,34 @@ async fn receive_until_idle<T>(
             }
         }
     }
+}
+
+/// Give a blocked reply one full idle interval, independent of new uploads.
+/// The caller can lend its receive timer: a successful write refreshes activity
+/// and a failed write ends the relay. Ready writes never touch the timer.
+/// Pin the write at the call site to avoid reserving a second copy of the
+/// reply future for the entire lifetime of every UDP association.
+pub fn write_reply<'a>(
+    mut write: Pin<&'a mut impl Future<Output = io::Result<()>>>,
+    mut timer: Pin<&'a mut Sleep>,
+) -> impl Future<Output = io::Result<()>> + 'a {
+    let mut armed = false;
+    poll_fn(move |cx| {
+        if let Poll::Ready(result) = write.as_mut().poll(cx) {
+            return Poll::Ready(result);
+        }
+        if !armed {
+            timer.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+            armed = true;
+        }
+        timer.as_mut().poll(cx).map(|()| {
+            notes::finish("reply-timeout");
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "UDP reply write timed out",
+            ))
+        })
+    })
 }
 
 /// Number of datagrams an inbound UDP session queues while establishing its outbound.
@@ -516,7 +545,7 @@ impl Tunnel {
                     idle_expired.store(true, std::sync::atomic::Ordering::Release);
                     return Ok(());
                 };
-                packet?.await?;
+                write_reply(std::pin::pin!(packet?), idle.as_mut()).await?;
                 *activity.lock().expect("UDP activity") = Instant::now();
             }
         };
@@ -651,9 +680,6 @@ fn should_downgrade_quic<R>(
 
 #[cfg(test)]
 mod tests {
-    use std::future::poll_fn;
-    use std::task::Poll;
-
     use tokio::sync::oneshot;
 
     use super::*;

@@ -2,24 +2,23 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use http::uri::Authority;
 use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::trusttunnel::server::{self, Handler, Relay, Target};
 use mahoro_transport::trusttunnel::{InboundPackets, write_packet_reply};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
 
 use crate::connect::Router;
 use crate::trojan::{DatagramInput, route_datagrams_current};
+use crate::udp::framed_replies;
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub async fn serve(
@@ -94,13 +93,9 @@ async fn relay_udp(
         reader: InboundPackets::new(reader),
         buffer: PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE),
     };
-    let (replies, mut received) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-    let send = async {
-        while let Some((source, payload)) = received.recv().await {
-            write_packet_reply(&mut writer, source, &payload).await?;
-        }
-        Ok(())
-    };
+    let (replies, send) = framed_replies!(|source, payload| {
+        write_packet_reply(&mut writer, source, &payload).await
+    });
     tokio::select! {
         result = send => result,
         result = route_datagrams_current(input, metadata, || Cow::Owned(current_tunnel()), replies) => result,

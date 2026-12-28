@@ -55,6 +55,28 @@ pub(crate) struct UdpIngress<'a> {
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
 type FramedResponse = (SocketAddr, Vec<u8>);
 
+// The route only waits for space in the reply queue. Bound the actual carrier
+// write too: it can stall even if a single reply never fills the queue. Never
+// resume a partially written frame or time out a carrier waiting for input.
+macro_rules! framed_replies {
+    (|$source:pat_param, $payload:pat_param| $write:expr) => {{
+        use mahoro_core::udp::{UDP_QUEUE_CAPACITY, write_reply};
+        let (replies, mut received) =
+            tokio::sync::mpsc::channel::<(std::net::SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
+        let writer = async move {
+            let timer = tokio::time::sleep(std::time::Duration::ZERO);
+            tokio::pin!(timer);
+            while let Some(($source, $payload)) = received.recv().await {
+                write_reply(std::pin::pin!(async { $write }), timer.as_mut()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        (replies, writer)
+    }};
+}
+
+pub(crate) use framed_replies;
+
 struct ReplySender {
     socket: RwLock<Option<Arc<UdpSocket>>>,
     blocked: mpsc::Sender<UdpResponse>,
@@ -838,6 +860,100 @@ mod tests {
     use super::*;
     #[cfg(feature = "embed")]
     use mahoro_core::config::RawConfig;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_frame_releases_the_queue_but_each_write_gets_a_fresh_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        use tokio::time::{advance, timeout};
+
+        let (mut writer, mut reader) = duplex(1);
+        let (replies, send) = framed_replies!(|_, payload| writer.write_all(&payload).await);
+        let address = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let mut send = std::pin::pin!(send);
+        assert!(timeout(Duration::from_secs(90), &mut send).await.is_err());
+        replies.send((address, vec![1, 2])).await.unwrap();
+        replies.send((address, vec![3, 4])).await.unwrap();
+        assert!(timeout(Duration::from_secs(59), &mut send).await.is_err());
+        assert_eq!(reader.read_u8().await.unwrap(), 1);
+        assert!(timeout(Duration::from_secs(2), &mut send).await.is_err());
+        assert_eq!(reader.read_u8().await.unwrap(), 2);
+        advance(Duration::from_secs(59)).await;
+        let error = timeout(Duration::from_secs(1), send)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(replies.is_closed());
+    }
+
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn new_uploads_cannot_pin_a_blocked_udp_reply() {
+        use tokio::time::{advance, pause, resume, timeout};
+
+        let tunnel = Tunnel::from_raw_config(
+            &RawConfig {
+                rules: vec!["MATCH,DIRECT".into()],
+                ..RawConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = backend.local_addr().unwrap();
+        let packet = |byte| UdpPacket {
+            target: SocksAddr::from_socket_addr(remote),
+            payload: vec![byte],
+            resolver: tunnel.resolver().clone(),
+            reply: (),
+        };
+        let (tx, mut queue) = mpsc::channel(1);
+        let blocked = tokio::sync::Notify::new();
+        let route = tunnel.handle_udp(
+            Metadata {
+                network: Network::Udp,
+                inbound_type: InboundType::Socks5,
+                dst_ip: Some(remote.ip()),
+                dst_port: remote.port(),
+                ..Metadata::default()
+            },
+            packet(1),
+            &mut queue,
+            UdpSessionLifetime::IdleTimeout,
+            |_| {},
+            |_, _, payload| {
+                assert_eq!(payload, [2]);
+                blocked.notify_one();
+                std::future::pending()
+            },
+        );
+        tokio::pin!(route);
+        let peer = async {
+            let mut bytes = [0; 1];
+            let (_, source) = backend.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [1]);
+            backend.send_to(&[2], source).await.unwrap();
+            blocked.notified().await;
+            pause();
+            advance(Duration::from_secs(55)).await;
+            resume();
+            tx.send(packet(3)).await.unwrap();
+            assert_eq!(backend.recv_from(&mut bytes).await.unwrap().1, source);
+            assert_eq!(bytes, [3]);
+        };
+        tokio::select! {
+            result = &mut route => panic!("premature UDP close: {result:?}"),
+            result = timeout(Duration::from_secs(65), peer) => result.unwrap(),
+        }
+        assert!(!tunnel.stats().is_empty());
+        pause();
+        let error = timeout(Duration::from_secs(6), route)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(tunnel.stats().is_empty());
+    }
 
     #[tokio::test]
     async fn old_session_cannot_hold_or_send_from_a_rebound_listener() {

@@ -7,17 +7,16 @@ use std::sync::Arc;
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::config::NamedSnell;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::simple_obfs::{self, SimpleObfsMode};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::snell::{SnellRequest, SnellServer, SnellUdpReader, SnellVersion};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
 
 use crate::ProxyRoute;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, route_datagrams};
+use crate::udp::framed_replies;
 
 pub struct SnellService {
     psk: Vec<u8>,
@@ -113,14 +112,8 @@ impl SnellService {
                         metadata(&SocksAddr::Ipv4(Ipv4Addr::UNSPECIFIED, 0), client_id);
                     metadata.network = Network::Udp;
                     let (reader, mut writer) = server.start_udp().await?;
-                    let (replies, mut received) =
-                        mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-                    let send = async {
-                        while let Some((source, payload)) = received.recv().await {
-                            writer.send(source, &payload).await?;
-                        }
-                        Ok(())
-                    };
+                    let (replies, send) =
+                        framed_replies!(|source, payload| writer.send(source, &payload).await);
                     return tokio::select! {
                         result = send => result,
                         result = route_datagrams(reader, metadata, tunnel, replies) => result,

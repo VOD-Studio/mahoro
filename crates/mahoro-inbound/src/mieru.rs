@@ -10,16 +10,15 @@ use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::config::{NamedListenerConfig, NamedMieru};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_mieru::tcp_session::{ConnectTarget, SessionRequest, SingleSessionListener, udp};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use self::idle::IdleCarriers;
 use crate::socks::socks_addr_to_metadata;
-use crate::udp::{FramedIngress, UdpSessions};
+use crate::udp::{FramedIngress, UdpSessions, framed_replies};
 use crate::{CurrentTunnel, ProxyConnection, canonical_socket_addr};
 
 pub use mahoro_mieru::tcp_session::ServerReplay;
@@ -178,7 +177,9 @@ async fn relay_udp(
 ) -> io::Result<()> {
     let (reader, mut writer) = udp::split(stream);
     let mut reader = reader.with_max_packet_len(UDP_RECEIVE_BUFFER_SIZE);
-    let (replies, mut received) = mpsc::channel(UDP_QUEUE_CAPACITY);
+    let (replies, download) = framed_replies!(|source, payload| {
+        writer.send(&ConnectTarget::Socket(source), &payload).await
+    });
     let ingress =
         FramedIngress::with_source(sessions, canonical_socket_addr(peer), metadata, replies);
     let upload = async {
@@ -190,14 +191,6 @@ async fn relay_udp(
                 }
             };
             ingress.forward(&current_tunnel(), target, payload);
-        }
-        Ok(())
-    };
-    let download = async {
-        while let Some((source, payload)) = received.recv().await {
-            writer
-                .send(&ConnectTarget::Socket(source), &payload)
-                .await?;
         }
         Ok(())
     };

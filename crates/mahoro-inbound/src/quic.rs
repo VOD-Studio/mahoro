@@ -7,11 +7,9 @@ use std::sync::Arc;
 
 use mahoro_common::metadata::{Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::socks5::SocksAddr;
-use tokio::sync::mpsc;
 
-use crate::udp::FramedIngress;
+use crate::udp::{FramedIngress, framed_replies};
 
 pub(super) fn local_addr(bound: SocketAddr, ip: Option<IpAddr>) -> SocketAddr {
     SocketAddr::new(ip.unwrap_or(bound.ip()), bound.port())
@@ -31,13 +29,10 @@ where
     metadata.network = Network::Udp;
     // The association's local endpoint is not the destination of each datagram.
     metadata.raw_dst_addr = None;
-    let (replies, mut outgoing) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-    let send = async {
-        while let Some((source, payload)) = outgoing.recv().await {
-            send_to(payload, source).await?;
-        }
+    let (replies, send) = framed_replies!(|source, payload| {
+        send_to(payload, source).await?;
         Ok(())
-    };
+    });
     let route = async {
         let ingress = FramedIngress::new(metadata, replies, true);
         loop {

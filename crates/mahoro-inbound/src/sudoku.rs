@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams_current};
 use crate::tunnel::relay_fallback;
+use crate::udp::framed_replies;
 use crate::{ProxyConnection, ProxyRoute};
 
 pub type CurrentTunnelFn = Arc<dyn Fn() -> Arc<Tunnel> + Send + Sync>;
@@ -553,14 +554,9 @@ async fn handle_udp(
         reader: uot::Reader::new(reader),
         buffer: vec![0; usize::from(u16::MAX)],
     };
-    let (replies, mut receive) = mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-    let send = async {
-        while let Some((source, payload)) = receive.recv().await {
-            uot::write_datagram(&mut writer, &SocksAddr::from_socket_addr(source), &payload)
-                .await?;
-        }
-        Ok(())
-    };
+    let (replies, send) = framed_replies!(|source, payload| {
+        uot::write_datagram(&mut writer, &SocksAddr::from_socket_addr(source), &payload).await
+    });
     tokio::select! {
         result = send => result,
         result = route_datagrams_current(input, metadata, || Cow::Owned(current_tunnel()), replies) => result,
