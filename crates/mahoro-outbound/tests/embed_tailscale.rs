@@ -21,20 +21,6 @@ use tokio::time::{advance, pause, resume, timeout};
 // 进程级工厂独占一个测试进程。只在回环地址接收 /key，不连接真实控制端。
 #[tokio::test]
 async fn tailscale_login_shares_the_dial_generation_and_survives_a_caller_timeout() {
-    // 仅为回环测试子进程确认实验性依赖，不改变宿主进程和生产环境的门槛。
-    const OPT_IN: &str = "this_is_unstable_software";
-    if std::env::var("TS_RS_EXPERIMENT").as_deref() != Ok(OPT_IN) {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .env("TS_RS_EXPERIMENT", OPT_IN)
-            .args([
-                "--exact",
-                "tailscale_login_shares_the_dial_generation_and_survives_a_caller_timeout",
-            ])
-            .status()
-            .unwrap();
-        assert!(result.success());
-        return;
-    }
     timeout(Duration::from_secs(20), async {
         let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -83,7 +69,16 @@ async fn tailscale_login_shares_the_dial_generation_and_survives_a_caller_timeou
         let mut socket = BufReader::new(socket);
         let mut request = String::new();
         socket.read_line(&mut request).await.unwrap();
-        assert!(request.starts_with("GET /key?"));
+        let mut parts = request.split_ascii_whitespace();
+        assert_eq!(parts.next(), Some("GET"));
+        let base = url::Url::parse(&format!("http://{}", control.local_addr().unwrap())).unwrap();
+        let url = base.join(parts.next().unwrap()).unwrap();
+        assert_eq!(url.origin(), base.origin());
+        assert_eq!(url.path(), "/key");
+        assert!(
+            url.query_pairs()
+                .any(|(k, v)| k == "v" && v.parse::<u32>().is_ok())
+        );
         let mut events = tokio::select! {
             events = proxy.watch_tailscale_login(&ctx) => events.unwrap(),
             _ = &mut dial => panic!("registration is still pending"),

@@ -80,6 +80,7 @@ impl TailscaleUnderlay {
         NetUnderlay {
             tcp_dialer: Some(Arc::new(TailscaleTcpDialer(self.clone()))),
             root_cert_store: Some(self.roots.clone()),
+            allow_http_key_fetch: false,
         }
     }
 
@@ -276,6 +277,32 @@ fn lookup_error(error: DnsError) -> io::Error {
 struct TailscaleTcpDialer(Arc<TailscaleUnderlay>);
 
 impl UnderlayTcpDialer for TailscaleTcpDialer {
+    fn resolve_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Ipv4Addr>> + Send + '_>> {
+        Box::pin(async move {
+            let context = self.0.context();
+            if context.has_upstream_proxy()
+                || matches!(self.0.preference, DirectIpPreference::Ipv6Only)
+            {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            }
+            let addresses = context
+                .resolver
+                .resolve_proxy_host(&host, Some(IpFamily::V4))
+                .await
+                .map_err(lookup_error)?;
+            addresses
+                .socket_addrs(0)
+                .find_map(|address| match address.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                })
+                .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+        })
+    }
+
     fn dial_tcp<'a>(
         &'a self,
         host: String,
@@ -459,28 +486,19 @@ saj3XuR/9zPJMlvlFXiQBoPGSgL8EwV4CA==
     }
 
     #[tokio::test]
-    async fn tailnet_lock_bootstrap_never_dials_around_a_missing_proxy() {
+    async fn control_dial_never_bypasses_a_missing_proxy() {
         let control = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let context = DialContext::new(
             Arc::new(Dialer::default()),
             Arc::new(DnsResolver::new(ResolverConfig::default())),
         )
         .via_test_proxy("missing");
-        let config = ts_control::Config {
-            server_url: format!("http://{}/", control.local_addr().unwrap())
-                .parse()
-                .unwrap(),
-            allow_http_key_fetch: true,
-            underlay: TailscaleUnderlay::new(&context, None, None, DirectIpPreference::DualStack)
-                .net_underlay(),
-            ..Default::default()
-        };
-        let keys = tailscale::keys::NodeState::generate();
+        let underlay = TailscaleUnderlay::new(&context, None, None, DirectIpPreference::DualStack);
+        let addr = control.local_addr().unwrap();
+        let hook = underlay.net_underlay().tcp_dialer.unwrap();
         tokio::select! {
-            result = ts_control::tka_bootstrap(&config, &keys, String::new()) => {
-                assert!(matches!(result, Err(ts_control::TkaSyncError::NetworkError)));
-            }
-            _ = control.accept() => panic!("Tailnet Lock connected directly"),
+            result = hook.dial_tcp(addr.ip().to_string(), addr.port()) => assert!(result.is_err()),
+            _ = control.accept() => panic!("control connected directly"),
         }
     }
     #[tokio::test]

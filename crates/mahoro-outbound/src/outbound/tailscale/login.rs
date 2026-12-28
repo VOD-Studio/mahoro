@@ -22,12 +22,8 @@ fn status(state: &DeviceState, control: &Url, has_key: bool) -> io::Result<Tails
     match state {
         DeviceState::Running => Ok(TailscaleLogin::Running),
         DeviceState::NeedsMachineAuth => Ok(TailscaleLogin::NeedsApproval),
-        DeviceState::Failed(error) => Err(registration_error(error.clone())),
-        DeviceState::Expired => Err(registration_error(tailscale::RegistrationError::KeyExpired)),
-        // 控制端可能重新下发节点映射。当前登录应报错，但不销毁仍在重试的设备。
-        DeviceState::NodeRemoved => Err(registration_error(
-            tailscale::RegistrationError::NodeRemoved,
-        )),
+        DeviceState::Failed(kind) => Err(registration_error(*kind)),
+        DeviceState::Expired => Err(registration_error(io::ErrorKind::PermissionDenied)),
         _ if has_key => Ok(TailscaleLogin::KeyConfigured),
         DeviceState::NeedsLogin(url) => authorize(control, url),
         _ => Ok(TailscaleLogin::Pending),
@@ -74,7 +70,6 @@ pub(super) fn watch(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
-    use tailscale::RegistrationError;
     use tokio::sync::watch;
 
     use super::*;
@@ -126,6 +121,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn official_control_accepts_login_handoff_but_not_a_lookalike_domain() {
+        let login = Url::parse("https://login.tailscale.com/a/test").unwrap();
+        let (state, rx) = watch::channel(DeviceState::NeedsLogin(login.clone()));
+        let (browser, consent) = watch::channel(None);
+        let mut events = watch(
+            rx,
+            consent,
+            ts_control::DEFAULT_CONTROL_SERVER.clone(),
+            false,
+        );
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            TailscaleLogin::Authorize(login.into())
+        );
+        state.send_replace(DeviceState::Running);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            TailscaleLogin::Running
+        );
+        browser.send_replace(Some(
+            Url::parse("https://login.tailscale.com.example/consent").unwrap(),
+        ));
+        let err = events.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn neither_registration_nor_later_consent_can_redirect_to_another_origin() {
         let hostile = Url::parse("https://control.example.test/secret").unwrap();
         for initial in [true, false] {
@@ -174,9 +197,7 @@ mod tests {
         );
         for state in [
             DeviceState::Expired,
-            DeviceState::NodeRemoved,
-            DeviceState::Failed(RegistrationError::AuthRejected("secret".into())),
-            DeviceState::Failed(RegistrationError::NeedsLogin(url)),
+            DeviceState::Failed(io::ErrorKind::PermissionDenied),
         ] {
             let err = status(&state, &control(), true).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);

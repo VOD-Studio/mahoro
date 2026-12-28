@@ -114,7 +114,9 @@ jobs:
             needs_openssl4: false
           - name: proto-tailscale
             cli_args: --features proto-tailscale
-            test_cmd: cargo test -p mahoro-outbound --features proto-tailscale --locked
+            test_cmd: |
+              cargo test -p mahoro-outbound --features proto-tailscale --locked
+              cargo test --locked -p mahoro-outbound -p mahoro-core --no-default-features --features mahoro-outbound/proto-tailscale,mahoro-core/embed --lib --test embed_tailscale tailscale
             version_args: --proto-tailscale
             needs_openssl4: false
           - name: proto-zerotier

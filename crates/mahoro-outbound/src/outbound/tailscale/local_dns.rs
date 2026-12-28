@@ -156,7 +156,7 @@ impl RunningDevice {
         if known {
             return Ok(LocalAnswer::Found(None));
         }
-        let show_v6 = me.cap_map.contains_key("magicdns-aaaa");
+        let show_v6 = me.node_capabilities.contains_key("magicdns-aaaa");
         let mut owner = name.clone();
         while owner.num_labels() > 1 {
             let key = owner.to_ascii();

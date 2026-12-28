@@ -1,0 +1,11 @@
+[package]
+name = "ts_test_util"
+version = "0.8.1"
+description = "test utilities for tailscale-rs"
+categories = ["development-tools::testing"]
+keywords = ["tailscale", "test"]
+repository = "https://github.com/tailscale/tailscale-rs"
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+rust-version = "1.92.0"

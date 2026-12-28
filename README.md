@@ -307,6 +307,13 @@ To add SSH, Tailscale or ZeroTier, select the corresponding
 Rebuild custom variants from source when updating them. The controller
 downloads the published build for your platform.
 
+`proto-tailscale` uses the official [Tailscale Rust SDK](https://github.com/tailscale/tailscale-rs)
+with Mahoro's networking and sign-in hooks. Embedded clients can enable
+`embed` and `proto-tailscale` on `mahoro-outbound` without copying Tailscale
+patches into their Cargo workspace or setting an experimental environment
+variable. The outbound connects to peers; it does not publish local ports.
+Tailnets that require Tailnet Lock are not supported.
+
 See the [test guide](tests/README.md) for interoperability checks and
 [contributor guide](AGENTS.md) for workspace conventions.
 

@@ -22,7 +22,7 @@ impl RunningDevice {
         request: &Message,
         question: &Query,
     ) -> io::Result<Message> {
-        let active_exit = self.active_exit_peer().await?;
+        let active_exit = self.device().active_exit_peer();
         let resolvers = select_resolvers(config, question.name(), active_exit.as_ref());
         if resolvers.is_empty() {
             return Err(unsupported("no configured Tailscale DNS resolver"));
@@ -76,7 +76,7 @@ impl RunningDevice {
             }
             return Ok(true);
         }
-        self.installed_route_covers(ip).await
+        Ok(self.installed_route_covers(ip))
     }
 
     async fn query_resolver(
@@ -236,7 +236,7 @@ fn select_resolvers(
         if let Some(split) = split_resolvers_for_exit_node(config, name) {
             return split;
         }
-        let plain: Vec<_> = config.resolvers_with_exit_node().cloned().collect();
+        let plain: Vec<_> = config.resolvers_with_exit_node().copied().collect();
         let doh = config.doh_exit_node_resolvers.clone();
         if !plain.is_empty() || !doh.is_empty() {
             return SelectedResolvers { plain, doh };
@@ -296,7 +296,7 @@ fn split_resolvers_for_exit_node(config: &DnsConfig, name: &Name) -> Option<Sele
             let plain: Vec<_> = resolvers
                 .iter()
                 .filter(|resolver| resolver.use_with_exit_node)
-                .cloned()
+                .copied()
                 .collect();
             let doh = config
                 .doh_exit_node_routes

@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use tailscale::netstack::{TcpStream, UdpSocket};
-use tailscale::{Config, Device, ExitNodeSelector, NodeInfo};
+use tailscale::{Config, Device, DeviceState, ExitNodeSelector};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -37,22 +37,13 @@ mod underlay;
 
 use underlay::TailscaleUnderlay;
 
-const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_STATE_DIR: &str = "tailscale";
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-const EXIT_NODE_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
-const AUTO_EXIT_NODE_TIMEOUT: Duration = Duration::from_secs(3);
 const SERVICE_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 const SERVICE_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ExitNodeChoice {
-    Selector(ExitNodeSelector),
-    Auto,
-}
-
-fn parse_exit_node(raw: &str) -> Option<ExitNodeChoice> {
+fn parse_exit_node(raw: &str) -> Option<ExitNodeSelector> {
     if raw.is_empty() {
         return None;
     }
@@ -60,13 +51,13 @@ fn parse_exit_node(raw: &str) -> Option<ExitNodeChoice> {
         .strip_prefix("auto:")
         .is_some_and(|expr| !expr.is_empty())
     {
-        return Some(ExitNodeChoice::Auto);
+        return Some(ExitNodeSelector::Auto);
     }
     let selector = match raw.parse::<IpAddr>() {
         Ok(ip) => ExitNodeSelector::Ip(ip.to_canonical()),
         Err(_) => ExitNodeSelector::Name(raw.to_owned()),
     };
-    Some(ExitNodeChoice::Selector(selector))
+    Some(selector)
 }
 
 struct Profile {
@@ -77,7 +68,7 @@ struct Profile {
     state_dir: String,
     ephemeral: bool,
     accept_routes: bool,
-    exit_node: Option<ExitNodeChoice>,
+    exit_node: Option<ExitNodeSelector>,
     exit_node_allow_lan_access: bool,
     udp: bool,
     preference: DirectIpPreference,
@@ -132,12 +123,11 @@ impl Profile {
             })
             .transpose()?;
         let raw_control_url = string("control-url")?;
-        let control_url = ts_control::parse_http_url(if raw_control_url.is_empty() {
-            DEFAULT_CONTROL_URL
+        let control_url = if raw_control_url.is_empty() {
+            ts_control::DEFAULT_CONTROL_SERVER.clone()
         } else {
-            &raw_control_url
-        })
-        .ok_or("invalid Tailscale control-url")?;
+            ts_control::parse_http_url(&raw_control_url).ok_or("invalid Tailscale control-url")?
+        };
         let hostname = {
             let value = string("hostname")?;
             (!value.is_empty()).then_some(value)
@@ -192,10 +182,7 @@ pub(super) struct Tailscale {
     name: String,
     profile: Arc<Profile>,
     state: SafePath,
-    #[cfg(feature = "embed")]
     runtime: Arc<AsyncMutex<Option<Generation>>>,
-    #[cfg(not(feature = "embed"))]
-    runtime: AsyncMutex<Option<Generation>>,
     delays: DelayStore,
 }
 
@@ -242,38 +229,42 @@ impl Tailscale {
 
     async fn running(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
         let runtime = self.started(ctx).await?;
-        #[cfg(feature = "embed")]
-        {
-            // 登录与拨号共享设备，等待用户授权时不能占住创建锁或销毁节点。
-            if !matches!(
-                runtime.device().device_state(),
-                tailscale::DeviceState::Running
-            ) {
-                runtime
-                    .device()
-                    .wait_until_running(Some(START_TIMEOUT))
+        // 登录与拨号共享设备，等待授权或首份路由时不占用创建锁。
+        let mut state = runtime.device().watch_state();
+        tokio::time::timeout(START_TIMEOUT, async {
+            {
+                let ready = state
+                    .wait_for(|status| {
+                        matches!(status, DeviceState::Running)
+                            || Self::terminal(status)
+                            || (!cfg!(feature = "embed")
+                                && matches!(status, DeviceState::NeedsLogin(_)))
+                    })
                     .await
-                    .map_err(registration_error)?;
+                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                match &*ready {
+                    DeviceState::Running => {}
+                    DeviceState::Failed(kind) => return Err(registration_error(*kind)),
+                    _ => return Err(registration_error(io::ErrorKind::PermissionDenied)),
+                }
             }
-            if self.profile.exit_node.is_some() {
-                runtime
-                    .exit_ready
-                    .get_or_init(|| runtime.configure_exit(&self.profile))
-                    .await;
+            if self.profile.accept_routes || self.profile.exit_node.is_some() {
+                runtime.device().wait_for_routes().await;
             }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
         Ok(runtime)
     }
 
-    #[cfg(feature = "embed")]
-    fn terminal(state: &tailscale::DeviceState) -> bool {
+    fn terminal(state: &DeviceState) -> bool {
         matches!(
             state,
             tailscale::DeviceState::Failed(_) | tailscale::DeviceState::Expired
         )
     }
 
-    #[cfg(feature = "embed")]
     async fn retire(active: &mut Option<Generation>) {
         if let Some(Generation::Started(previous)) = active.take()
             && let Some(mut previous) = Arc::into_inner(previous)
@@ -283,7 +274,6 @@ impl Tailscale {
         }
     }
 
-    #[cfg(feature = "embed")]
     fn retire_on_failure(
         slot: std::sync::Weak<AsyncMutex<Option<Generation>>>,
         runtime: &Arc<RunningDevice>,
@@ -293,9 +283,7 @@ impl Tailscale {
         let generation = Arc::downgrade(runtime);
         let starter = tokio::task::id();
         tokio::spawn(async move {
-            if state.wait_for(Self::terminal).await.is_err() {
-                return;
-            }
+            let _ = state.wait_for(Self::terminal).await;
             if let Some(slot) = slot.upgrade() {
                 let mut active = slot.lock().await;
                 let current = match &*active {
@@ -313,7 +301,6 @@ impl Tailscale {
 
     async fn started(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
         let mut active = self.runtime.lock().await;
-        #[cfg(feature = "embed")]
         if let Some(Generation::Started(runtime)) = &*active
             && Self::terminal(&runtime.device().device_state())
         {
@@ -333,13 +320,11 @@ impl Tailscale {
                 profile.preference,
             );
             let has_upstream_proxy = ctx.has_upstream_proxy();
-            #[cfg(feature = "embed")]
             let slot = Arc::downgrade(&self.runtime);
             // A DNS or dial timeout can end its caller before registration completes.
             *active = Some(Generation::Starting(Starting(tokio::spawn(async move {
                 let runtime =
                     RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await?;
-                #[cfg(feature = "embed")]
                 Self::retire_on_failure(slot, &runtime);
                 Ok(runtime)
             }))));
@@ -355,21 +340,8 @@ impl Tailscale {
     }
 }
 
-fn registration_error(error: tailscale::RegistrationError) -> io::Error {
-    use tailscale::RegistrationError;
-
-    match error {
-        RegistrationError::NeedsLogin(_) => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Tailscale requires interactive login",
-        ),
-        RegistrationError::Timeout => io::ErrorKind::TimedOut.into(),
-        RegistrationError::NetworkUnreachable => io::ErrorKind::NetworkUnreachable.into(),
-        _ => io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Tailscale registration failed",
-        ),
-    }
+fn registration_error(kind: io::ErrorKind) -> io::Error {
+    io::Error::new(kind, "Tailscale registration failed")
 }
 
 struct RunningDevice {
@@ -379,9 +351,6 @@ struct RunningDevice {
     peer_dns: Arc<mahoro_dns::WireCache>,
     preference: DirectIpPreference,
     ports: Arc<Mutex<Ports>>,
-    #[cfg(feature = "embed")]
-    exit_ready: tokio::sync::OnceCell<()>,
-    exit_watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 async fn lock_state_directory(state: &Path) -> io::Result<File> {
@@ -453,45 +422,22 @@ impl RunningDevice {
             .await
             .map_err(io::Error::other)?;
         options.control_server_url = profile.control_url.clone();
-        options.allow_http_key_fetch = profile.control_url.scheme() == "http";
         options.requested_hostname = profile.hostname.clone();
         options.requested_tags = profile.advertise_tags.clone();
         options.ephemeral = profile.ephemeral;
         options.accept_routes = profile.accept_routes;
         options.exit_node_allow_lan_access = profile.exit_node_allow_lan_access;
-        options.exit_node = match &profile.exit_node {
-            Some(ExitNodeChoice::Selector(selector)) => Some(selector.clone()),
-            Some(ExitNodeChoice::Auto) | None => None,
-        };
-        options.accept_dns = true;
-        // A named DNS resolver can use an IPv6 peer even when payload
-        // destinations have an IPv4-only preference.
-        options.enable_ipv6 = true;
+        options.exit_node = profile.exit_node.clone();
         options.net_underlay = underlay.net_underlay();
+        options.net_underlay.allow_http_key_fetch = profile.control_url.scheme() == "http";
         options.udp_binder = Some(underlay.udp_binder());
         #[cfg(feature = "embed")]
         crate::tailscale_network::configure(&mut options)?;
 
         let device = Device::new(&options, profile.auth_key.clone())
             .await
-            .map_err(|error| match error {
-                #[cfg(feature = "embed")]
-                tailscale::Error::Internal(tailscale::InternalErrorKind::NetworkMonitorStart(
-                    kind,
-                )) => io::Error::new(kind, "cannot start Tailscale network monitor"),
-                tailscale::Error::UnstableEnvVar => io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Tailscale requires explicit TS_RS_EXPERIMENT opt-in",
-                ),
-                _ => io::Error::other("cannot start Tailscale device"),
-            })?;
-        #[cfg(not(feature = "embed"))]
-        if let Err(error) = device.wait_until_running(Some(START_TIMEOUT)).await {
-            // Complete the failed generation before exposing the directory to another owner.
-            let _ = tokio::spawn(Self::stop(device, directory_lock)).await;
-            return Err(registration_error(error));
-        }
-        let runtime = Arc::new(Self {
+            .map_err(|_| io::Error::other("cannot start Tailscale device"))?;
+        Ok(Arc::new(Self {
             node: Some((device, directory_lock)),
             underlay,
             doh: doh::Clients::default(),
@@ -501,193 +447,21 @@ impl RunningDevice {
                 next: FIRST_EPHEMERAL_PORT,
                 active: HashSet::new(),
             })),
-            #[cfg(feature = "embed")]
-            exit_ready: tokio::sync::OnceCell::new(),
-            exit_watcher: Mutex::new(None),
-        });
-        #[cfg(not(feature = "embed"))]
-        runtime.configure_exit(profile).await;
-        Ok(runtime)
+        }))
     }
 
-    async fn configure_exit(self: &Arc<Self>, profile: &Profile) {
-        match &profile.exit_node {
-            Some(ExitNodeChoice::Selector(selector)) => {
-                self.wait_for_selected_exit_node(selector).await;
-            }
-            Some(ExitNodeChoice::Auto) => {
-                self.resolve_initial_auto_exit_node().await;
-                self.spawn_auto_exit_watcher();
-            }
-            None => {}
-        }
+    fn installed_route_covers(&self, ip: IpAddr) -> bool {
+        !is_service_ip(ip) && !ip.is_loopback() && self.device().installed_route_covers(ip)
     }
 
-    async fn wait_for_selected_exit_node(&self, selector: &ExitNodeSelector) {
-        let start = tokio::time::Instant::now();
-        while start.elapsed() < EXIT_NODE_SETTLE_TIMEOUT {
-            if self.device().active_exit_node().is_some() {
-                return;
-            }
-            // Give RouteUpdater a short window after Running to fold the initial netmap
-            // before concluding that no currently known exit peer matches the selector.
-            if start.elapsed() >= Duration::from_millis(150)
-                && let Ok(status) = self.device().status().await
-                && status.self_node.is_some()
-                && !status.peers.iter().any(|peer| {
-                    peer.is_exit_node
-                        && match selector {
-                            ExitNodeSelector::StableId(id) => &peer.stable_id == id,
-                            ExitNodeSelector::Ip(ip) => {
-                                peer.tailscale_ips.contains(ip)
-                                    || peer.ipv4 == *ip
-                                    || peer.ipv6 == *ip
-                            }
-                            ExitNodeSelector::Name(name) => status_node_matches_name(
-                                &peer.display_name,
-                                status.magic_dns_suffix.as_deref(),
-                                name,
-                            ),
-                        }
-                })
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn apply_auto_exit_node_once(&self) -> Option<bool> {
-        match self.device().suggest_exit_node().await {
-            Ok(Some(suggestion)) => {
-                let selector = ExitNodeSelector::StableId(suggestion.id);
-                if self.device().set_exit_node(Some(selector)).await.is_ok() {
-                    let start = tokio::time::Instant::now();
-                    while start.elapsed() < Duration::from_millis(500) {
-                        if self.device().active_exit_node().is_some() {
-                            return Some(true);
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    return Some(self.device().active_exit_node().is_some());
-                }
-                Some(false)
-            }
-            Ok(None) => Some(false),
-            Err(_) => None,
-        }
-    }
-
-    async fn resolve_initial_auto_exit_node(&self) {
-        let start = tokio::time::Instant::now();
-        while start.elapsed() < AUTO_EXIT_NODE_TIMEOUT {
-            match self.apply_auto_exit_node_once().await {
-                Some(true) => return,
-                Some(false) if start.elapsed() >= Duration::from_millis(500) => return,
-                _ => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    }
-
-    fn spawn_auto_exit_watcher(self: &Arc<Self>) {
-        let weak: Weak<Self> = Arc::downgrade(self);
-        let handle = tokio::spawn(async move {
-            let mut watcher = {
-                let Some(runtime) = weak.upgrade() else {
-                    return;
-                };
-                match runtime.device().watch_netmap().await {
-                    Ok(rx) => rx,
-                    Err(_) => return,
-                }
-            };
-            while watcher.changed().await.is_ok() {
-                let Some(runtime) = weak.upgrade() else {
-                    return;
-                };
-                if runtime.device().active_exit_node().is_none() {
-                    let _ = runtime.apply_auto_exit_node_once().await;
-                }
-            }
-        });
-        *self
-            .exit_watcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
-    }
-
-    pub(super) async fn active_exit_peer(&self) -> io::Result<Option<NodeInfo>> {
-        let Some(exit_id) = self.device().active_exit_node() else {
-            return Ok(None);
-        };
-        let status = self.device().status().await.map_err(io::Error::other)?;
-        let Some(peer) = status
-            .peers
-            .into_iter()
-            .find(|peer| peer.stable_id == exit_id)
-        else {
-            return Ok(None);
-        };
-        for ip in peer
-            .tailscale_ips
-            .into_iter()
-            .chain([peer.ipv4, peer.ipv6])
-            .filter(|ip| !ip.is_unspecified())
-        {
-            if let Some(node) = self
-                .device()
-                .peer_by_tailnet_ip(ip)
-                .await
-                .map_err(io::Error::other)?
-            {
-                return Ok(Some(node));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(super) async fn installed_route_covers(&self, ip: IpAddr) -> io::Result<bool> {
+    fn destination_routable(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
-        if is_service_ip(ip) || ip.is_loopback() {
-            return Ok(false);
-        }
-        let accept_routes = self.device().accept_routes();
-        let active_exit = self.device().active_exit_node();
-        if !accept_routes && active_exit.is_none() {
-            return Ok(false);
-        }
-        if accept_routes {
-            let peers = self
-                .device()
-                .peers_with_route(ip)
-                .await
-                .map_err(io::Error::other)?;
-            if peers.iter().any(|peer| {
-                peer.routes_to_install(true, active_exit.as_ref())
-                    .any(|route| route.contains(&ip))
-            }) {
-                return Ok(true);
+        allows(self.preference, ip)
+            && if tailnet_ip(ip) {
+                !is_service_ip(ip)
+            } else {
+                self.installed_route_covers(ip)
             }
-        }
-        if let Some(exit_id) = active_exit
-            && let Some(exit_peer) = self.active_exit_peer().await?
-        {
-            return Ok(exit_peer
-                .routes_to_install(accept_routes, Some(&exit_id))
-                .any(|route| route.contains(&ip)));
-        }
-        Ok(false)
-    }
-
-    async fn destination_routable(&self, ip: IpAddr) -> io::Result<bool> {
-        let ip = ip.to_canonical();
-        if !allows(self.preference, ip) || is_service_ip(ip) {
-            return Ok(false);
-        }
-        if tailnet_ip(ip) {
-            return Ok(true);
-        }
-        self.installed_route_covers(ip).await
     }
 
     async fn stop(device: Device, directory_lock: File) {
@@ -728,34 +502,27 @@ impl RunningDevice {
         let address = if numeric.is_some() || metadata.host.is_empty() {
             numeric
         } else if !metadata.host.trim_end_matches('.').contains('.') {
-            let mut resolved = self
-                .device()
-                .resolve(&metadata.host)
+            self.device()
+                .peer_by_name(metadata.host.trim_end_matches('.'))
                 .await
                 .map_err(io::Error::other)?
-                .map(IpAddr::V4)
-                .filter(|ip| allows(self.preference, *ip));
-            if resolved.is_none()
-                && let Some(peer) = self
-                    .device()
-                    .peer_by_name(&metadata.host)
-                    .await
-                    .map_err(io::Error::other)?
-            {
-                resolved = peer
-                    .addresses
-                    .iter()
-                    .map(|prefix| prefix.addr().to_canonical())
-                    .find(|ip| allows(self.preference, *ip));
-            }
-            resolved
+                .and_then(|peer| {
+                    peer.addresses
+                        .iter()
+                        .map(|prefix| prefix.addr().to_canonical())
+                        .filter(|ip| allows(self.preference, *ip))
+                        .min_by_key(|ip| {
+                            ip.is_ipv6()
+                                != matches!(self.preference, DirectIpPreference::PreferIpv6)
+                        })
+                })
         } else {
             let mut name = Name::from_utf8(&metadata.host).map_err(io::Error::other)?;
             name.set_fqdn(true);
             Some(self.lookup_peer(name).await?)
         };
         let address = match address {
-            Some(ip) if self.destination_routable(ip).await? => ip,
+            Some(ip) if self.destination_routable(ip) => ip,
             _ => {
                 return Err(unsupported(
                     "Tailscale destination requires a routable tailnet address in the selected address family",
@@ -819,7 +586,7 @@ impl RunningDevice {
                 _ => None,
             };
             if let Some(ip) = candidate
-                && self.destination_routable(ip).await?
+                && self.destination_routable(ip)
             {
                 return Ok(ip.to_canonical());
             }
@@ -840,7 +607,6 @@ impl RunningDevice {
         let config = self
             .device()
             .dns_config()
-            .await
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("Tailscale DNS is not ready"))?;
         if let Some(answer) = self
@@ -855,14 +621,6 @@ impl RunningDevice {
 
 impl Drop for RunningDevice {
     fn drop(&mut self) {
-        if let Some(watcher) = self
-            .exit_watcher
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            watcher.abort();
-        }
         if let Some((device, directory_lock)) = self.node.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
@@ -1026,7 +784,7 @@ impl DatagramSocket for TailnetDatagram {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            if !self.runtime.destination_routable(target.ip()).await? {
+            if !self.runtime.destination_routable(target.ip()) {
                 return Err(unsupported(
                     "Tailscale UDP requires a routable destination in the selected address family",
                 ));
@@ -1130,28 +888,6 @@ fn is_service_ip(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => ip == SERVICE_IPV4,
         IpAddr::V6(ip) => ip == SERVICE_IPV6,
     }
-}
-
-fn status_node_matches_name(display_name: &str, suffix: Option<&str>, query: &str) -> bool {
-    let display = display_name.trim_end_matches('.');
-    let query = query.trim_end_matches('.');
-    if display.eq_ignore_ascii_case(query) {
-        return true;
-    }
-    if let Some(suffix) = suffix.map(|s| s.trim_end_matches('.'))
-        && !suffix.is_empty()
-    {
-        let base = display
-            .get(display.len().saturating_sub(suffix.len())..)
-            .filter(|tail| tail.eq_ignore_ascii_case(suffix))
-            .and_then(|_| display.get(..display.len() - suffix.len()))
-            .and_then(|head| head.strip_suffix('.'))
-            .unwrap_or(display);
-        if base.eq_ignore_ascii_case(query) {
-            return true;
-        }
-    }
-    false
 }
 
 fn tailnet_ip(ip: IpAddr) -> bool {
@@ -1259,38 +995,22 @@ mod tests {
     #[test]
     fn exit_node_parser_matches_ip_hostname_and_auto_expressions() {
         assert_eq!(parse_exit_node(""), None);
-        assert_eq!(parse_exit_node("auto:any"), Some(ExitNodeChoice::Auto));
-        assert_eq!(parse_exit_node("auto:us"), Some(ExitNodeChoice::Auto));
-        assert_eq!(
-            parse_exit_node("auto:"),
-            Some(ExitNodeChoice::Selector(ExitNodeSelector::Name(
-                "auto:".to_owned()
-            )))
-        );
-        assert_eq!(
-            parse_exit_node("100.66.77.2"),
-            Some(ExitNodeChoice::Selector(ExitNodeSelector::Ip(
-                "100.66.77.2".parse().unwrap()
-            )))
-        );
-        assert_eq!(
-            parse_exit_node("::ffff:100.66.77.2"),
-            Some(ExitNodeChoice::Selector(ExitNodeSelector::Ip(
-                "100.66.77.2".parse().unwrap()
-            )))
-        );
-        assert_eq!(
-            parse_exit_node("fd7a:115c:a1e0:84::2"),
-            Some(ExitNodeChoice::Selector(ExitNodeSelector::Ip(
-                "fd7a:115c:a1e0:84::2".parse().unwrap()
-            )))
-        );
-        assert_eq!(
-            parse_exit_node("exit-peer.peers.mahoro.test."),
-            Some(ExitNodeChoice::Selector(ExitNodeSelector::Name(
-                "exit-peer.peers.mahoro.test.".to_owned()
-            )))
-        );
+        assert_eq!(parse_exit_node("auto:any"), Some(ExitNodeSelector::Auto));
+        assert_eq!(parse_exit_node("auto:us"), Some(ExitNodeSelector::Auto));
+        for name in ["auto:", "exit-peer.peers.mahoro.test."] {
+            assert_eq!(
+                parse_exit_node(name),
+                Some(ExitNodeSelector::Name(name.into()))
+            );
+        }
+        for ip in ["100.66.77.2", "::ffff:100.66.77.2", "fd7a:115c:a1e0:84::2"] {
+            assert_eq!(
+                parse_exit_node(ip),
+                Some(ExitNodeSelector::Ip(
+                    ip.parse::<IpAddr>().unwrap().to_canonical()
+                ))
+            );
+        }
     }
 
     #[test]
@@ -1346,7 +1066,7 @@ mod tests {
         assert_eq!(parsed.state_dir, "state");
         assert!(parsed.ephemeral);
         assert!(parsed.accept_routes);
-        assert_eq!(parsed.exit_node, Some(ExitNodeChoice::Auto));
+        assert_eq!(parsed.exit_node, Some(ExitNodeSelector::Auto));
         assert!(parsed.exit_node_allow_lan_access);
         assert_eq!(parsed.interface_name.as_deref(), Some("eth0"));
         assert_eq!(parsed.routing_mark, Some(73));
@@ -1387,27 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn status_node_name_matching_handles_base_fqdn_and_case() {
-        for query in [
-            "exit-peer",
-            "EXIT-PEER",
-            "exit-peer.peers.mahoro.test",
-            "EXIT-PEER.PEERS.MAHORO.TEST.",
-        ] {
-            assert!(
-                status_node_matches_name(
-                    "exit-peer.peers.mahoro.test",
-                    Some("peers.mahoro.test"),
-                    query
-                ),
-                "{query}"
-            );
-        }
-        assert!(!status_node_matches_name(
-            "exit-peer.peers.mahoro.test",
-            Some("peers.mahoro.test"),
-            "other-peer"
-        ));
+    fn only_reserved_dns_service_addresses_are_excluded() {
         assert!(is_service_ip("100.100.100.100".parse().unwrap()));
         assert!(is_service_ip("fd7a:115c:a1e0::53".parse().unwrap()));
         assert!(!is_service_ip("100.66.77.1".parse().unwrap()));

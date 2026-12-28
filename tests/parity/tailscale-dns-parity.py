@@ -258,7 +258,7 @@ def run_isolated(args):
         assert tail["read_text_from"](child, 8)["ready"]
         ca = context[3]["SSL_CERT_FILE"]
         env = {"SSL_CERT_FILE": ca, "TS_RS_EXTRA_CA_PEM": ca,
-               "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true",
+               "TS_NO_LOGS_NO_SUPPORT": "true",
                }
         for label in ("original", "native"):
             binary = getattr(args, label)

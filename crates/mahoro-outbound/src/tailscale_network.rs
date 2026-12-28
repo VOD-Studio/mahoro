@@ -35,9 +35,11 @@ pub(crate) fn configure(options: &mut tailscale::Config) -> io::Result<()> {
         let network = provider().map_err(|error| {
             io::Error::new(error.kind(), "cannot acquire Tailscale network provider")
         })?;
-        options.network_monitor = true;
-        options.link_monitor = Some(network.monitor);
-        options.interface_addrs = Some(network.interface_addrs);
+        options.network = Some(
+            tailscale::Network::new(network.monitor, network.interface_addrs).map_err(|error| {
+                io::Error::new(error.kind(), "cannot start Tailscale network monitor")
+            })?,
+        );
     } else if cfg!(target_env = "ohos") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
