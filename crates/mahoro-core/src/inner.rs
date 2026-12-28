@@ -7,6 +7,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use futures_util::FutureExt;
+use futures_util::future::{AbortHandle, abortable};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::resolver::DnsResolver;
 #[cfg(feature = "embed")]
@@ -16,7 +18,7 @@ use mahoro_outbound::adapter::{BoxedStream, DatagramSocket};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 #[cfg(feature = "embed")]
 use tokio_util::sync::CancellationToken;
 
@@ -162,9 +164,9 @@ pub async fn dial_inner_udp(
     .await
 }
 
-/// Opens an in-memory stream backed by an ordinary routed TCP connection.
-pub fn connect_tcp(tunnel: &Arc<Tunnel>, host: &str, port: u16, proxy: &str) -> DuplexStream {
-    relay_tcp(tunnel, metadata(Network::Tcp, host, port, proxy))
+/// Opens a routed stream whose relay ends when the HTTP transport releases it.
+pub fn connect_tcp(tunnel: &Arc<Tunnel>, host: &str, port: u16, proxy: &str) -> ScopedTcpStream {
+    spawn_scoped(tunnel, metadata(Network::Tcp, host, port, proxy))
 }
 
 /// Opens an in-memory stream for a daemon-owned `host:port` destination.
@@ -182,21 +184,47 @@ pub fn connect_tcp_address_scoped(
     address: &str,
     proxy: &str,
 ) -> io::Result<ScopedTcpStream> {
-    let (stream, relay) = tcp_relay(tunnel.clone(), tcp_address_metadata(address, proxy)?);
-    let mut tasks = JoinSet::new();
-    tasks.spawn(relay);
-    Ok(ScopedTcpStream { stream, tasks })
+    Ok(spawn_scoped(tunnel, tcp_address_metadata(address, proxy)?))
+}
+
+fn spawn_scoped(tunnel: &Arc<Tunnel>, metadata: Metadata) -> ScopedTcpStream {
+    let (stream, relay) = scoped_tcp_relay(tunnel.clone(), metadata);
+    tokio::spawn(relay);
+    stream
+}
+
+/// The caller drives the relay in its own executor. Dropping the client cancels
+/// both directions, even if the remote peer never answers a half-close.
+pub fn scoped_tcp_relay(
+    tunnel: Arc<Tunnel>,
+    metadata: Metadata,
+) -> (ScopedTcpStream, impl Future<Output = ()>) {
+    let (stream, relay) = tcp_relay(tunnel, metadata);
+    let (relay, abort) = abortable(relay);
+    let client = ScopedTcpStream {
+        stream,
+        abort: Some(abort),
+    };
+    (client, relay.map(drop))
 }
 
 pub struct ScopedTcpStream {
     stream: DuplexStream,
-    tasks: JoinSet<()>,
+    abort: Option<AbortHandle>,
+}
+
+impl Drop for ScopedTcpStream {
+    fn drop(&mut self) {
+        if let Some(abort) = &self.abort {
+            abort.abort();
+        }
+    }
 }
 
 impl ScopedTcpStream {
     /// Allows the routed connection to drain buffered bytes after a protocol handoff.
     pub fn finish_forwarding(&mut self) {
-        self.tasks.detach_all();
+        self.abort = None;
     }
 }
 
@@ -386,11 +414,44 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
-    use tokio::net::UdpSocket;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
     use tokio::time::timeout;
 
     use super::*;
     use crate::config::RawConfig;
+
+    #[tokio::test]
+    async fn dropping_a_routed_http_stream_retires_the_tracker_without_a_peer_fin() {
+        let tunnel = Tunnel::from_raw_config(
+            &RawConfig {
+                rules: vec!["MATCH,DIRECT".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        timeout(Duration::from_secs(3), async {
+            let mut client = connect_tcp(&tunnel, "127.0.0.1", port, "");
+            client.write_all(b"x").await.unwrap();
+            let (mut peer, _) = server.accept().await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'x');
+            client.shutdown().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peer.write_all(b"y").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'y');
+            assert_eq!(tunnel.stats().len(), 1);
+            drop(client);
+            while !tunnel.stats().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            drop(peer);
+        })
+        .await
+        .expect("a held origin must not retain the discarded HTTP route");
+    }
 
     #[tokio::test]
     async fn datagrams_share_a_route_and_return_their_reply_address() {

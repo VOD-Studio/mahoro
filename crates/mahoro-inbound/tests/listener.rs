@@ -157,6 +157,42 @@ async fn http_close_joins_connect_upgrade_and_pending_origin_response() {
     }).await;
 }
 
+#[tokio::test]
+async fn switching_http_users_releases_relays_even_when_origins_hold_their_write_halves() {
+    bounded(async {
+        let tunnel = direct();
+        let backend = TcpListener::bind(LOCAL).await.unwrap();
+        let target = backend.local_addr().unwrap();
+        let (addr, handle) = mixed(&tunnel).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut held = Vec::<TcpStream>::new();
+        for user in ["YTpw", "Yjpw", "YTpw"] {
+            let request = format!(
+                "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\
+                 Proxy-Connection: keep-alive\r\nProxy-Authorization: Basic {user}\r\n\r\n"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (mut origin, _) = backend.accept().await.unwrap();
+            assert!(headers(&mut origin).await.starts_with("GET / "));
+            origin
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+                .await
+                .unwrap();
+            assert!(headers(&mut client).await.starts_with("HTTP/1.1 200"));
+            assert_eq!(client.read_u8().await.unwrap(), b'x');
+            if let Some(previous) = held.last_mut() {
+                eof(previous).await;
+            }
+            assert_eq!(tunnel.stats().len(), 1);
+            held.push(origin);
+        }
+        handle.close().await.unwrap();
+        assert!(tunnel.stats().is_empty());
+        eof(held.last_mut().unwrap()).await;
+    })
+    .await;
+}
+
 async fn udp_roundtrip(client: &UdpSocket, backend: &UdpSocket, addr: SocketAddr, byte: u8) {
     let target = SocksAddr::from_socket_addr(backend.local_addr().unwrap());
     let packet = socks5::encode_udp_packet(&target, &[byte]).unwrap();

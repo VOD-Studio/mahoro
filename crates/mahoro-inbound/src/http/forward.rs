@@ -1,33 +1,43 @@
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use http::uri::Authority;
+use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::Uri;
-use hyper::body::Bytes;
+use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint};
 use hyper::rt::Executor as _;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
+use lru::LruCache;
 use mahoro_common::metadata::Metadata;
 use mahoro_core::inner;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::ca::default_crypto_provider;
 use mahoro_transport::http_connection::HttpConnection;
 use mahoro_transport::sing_mux::MuxStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{Instant, sleep_until};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tower_service::Service;
 
 pub(super) type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-pub(super) type ForwardClient = Client<TunnelConnector, Body>;
+type ForwardClient = Client<TunnelConnector, Body>;
+type Origin = (bool, Authority);
+
+// Like Mihomo's HTTP transport: 100 idle connections in total, not per host.
+const MAX_IDLE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 // 连接池、Hyper 驱动和路由管道都由下游连接轮询，断开时一起释放。
 #[derive(Clone)]
@@ -52,15 +62,151 @@ pub(super) fn executor() -> (Executor, impl Future<Output = std::convert::Infall
     })
 }
 
-pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata, executor: Executor) -> ForwardClient {
-    Client::builder(executor.clone())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(2)
-        .build(TunnelConnector {
+// A downstream HTTP/1 connection services requests serially. Each idle origin
+// needs at most one transport. Active responses and upgrades are never evicted.
+pub(super) struct Pool {
+    tunnel: Arc<Tunnel>,
+    executor: Executor,
+    state: Mutex<State>,
+    ready: Notify,
+}
+
+struct State {
+    template: Arc<Metadata>,
+    idle: LruCache<Origin, (Instant, ForwardClient)>,
+}
+
+impl Pool {
+    pub(super) fn new(tunnel: Arc<Tunnel>, inbound: &Metadata, executor: Executor) -> Arc<Self> {
+        let pool = Arc::new(Self {
             tunnel,
-            target: Target::Inbound(Arc::new(inbound), executor),
-        })
+            executor,
+            state: Mutex::new(State {
+                template: Arc::new(inbound.clone()),
+                idle: LruCache::new(MAX_IDLE),
+            }),
+            ready: Notify::new(),
+        });
+        pool.executor.execute(pool.clone().expire());
+        pool
+    }
+
+    pub(super) fn checkout(self: &Arc<Self>, user: String, origin: Origin) -> Checkout {
+        let mut state = self.state.lock().expect("forward pool");
+        if state.template.in_user != user {
+            state.idle.clear();
+            Arc::make_mut(&mut state.template).in_user = user;
+        }
+        let template = state.template.clone();
+        let cached = state.idle.pop(&origin);
+        drop(state);
+        let inner = match cached {
+            Some((deadline, client)) if deadline > Instant::now() => client,
+            _ => Client::builder(self.executor.clone())
+                .pool_idle_timeout(None)
+                .pool_max_idle_per_host(1)
+                .build(TunnelConnector {
+                    tunnel: self.tunnel.clone(),
+                    target: Target::Inbound(template.clone(), self.executor.clone()),
+                }),
+        };
+        Checkout {
+            pool: self.clone(),
+            template,
+            origin,
+            inner,
+        }
+    }
+
+    // One deadline per downstream, not one polling interval per origin.
+    // Inserting an entry can only move the oldest deadline later.
+    async fn expire(self: Arc<Self>) {
+        loop {
+            let deadline = {
+                let mut state = self.state.lock().expect("forward pool");
+                let now = Instant::now();
+                while let Some((_, (deadline, _))) = state.idle.peek_lru() {
+                    if *deadline > now {
+                        break;
+                    }
+                    state.idle.pop_lru();
+                }
+                state.idle.peek_lru().map(|(_, (deadline, _))| *deadline)
+            };
+            match deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => self.ready.notified().await,
+            }
+        }
+    }
+}
+
+pub(super) struct Checkout {
+    pool: Arc<Pool>,
+    template: Arc<Metadata>,
+    origin: Origin,
+    pub(super) inner: ForwardClient,
+}
+
+impl Checkout {
+    fn recycle(self) {
+        let mut state = self.pool.state.lock().expect("forward pool");
+        if Arc::ptr_eq(&state.template, &self.template) {
+            let wake = state.idle.is_empty();
+            state
+                .idle
+                .put(self.origin, (Instant::now() + IDLE_TIMEOUT, self.inner));
+            if wake {
+                self.pool.ready.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn recycle_after(self, body: Incoming) -> Body {
+        if body.is_end_stream() {
+            self.recycle();
+            return body.boxed_unsync();
+        }
+        ForwardBody {
+            body,
+            checkout: Some(self),
+        }
+        .boxed_unsync()
+    }
+}
+
+struct ForwardBody {
+    body: Incoming,
+    checkout: Option<Checkout>,
+}
+
+impl HttpBody for ForwardBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        let complete = match &frame {
+            None => true,
+            Some(Ok(frame)) => frame.is_trailers() || self.body.is_end_stream(),
+            Some(Err(_)) => false,
+        };
+        if complete && let Some(checkout) = self.checkout.take() {
+            checkout.recycle();
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 #[derive(Clone)]
@@ -114,10 +260,8 @@ impl Service<Uri> for TunnelConnector {
                 Target::Inbound(template, executor) => {
                     let mut metadata = (**template).clone();
                     set_destination(&mut metadata, host, port);
-                    let (client, relay) = tokio::io::duplex(32 * 1024);
-                    executor.execute(async move {
-                        let _ = tunnel.handle_tcp(relay, metadata).await;
-                    });
+                    let (client, relay) = inner::scoped_tcp_relay(tunnel, metadata);
+                    executor.execute(relay);
                     client
                 }
                 Target::Fixed(..) => inner::connect_tcp(&tunnel, host, port, ""),

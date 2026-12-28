@@ -2,13 +2,16 @@
 """Compare framed HTTP forwarding, connection reuse and destination selection."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import http.client
 import http.server
 from pathlib import Path
 import runpy
+import select
 import socket
 import ssl
+import time
 
 
 proxy = runpy.run_path(str(Path(__file__).with_name("http-inbound-parity.py")))
@@ -189,10 +192,73 @@ listeners:
     print(f"{binary}: persistent HTTP routing, pooled connections, bodies, HTTPS origins and Upgrade passed")
 
 
+def idle_origins(binary, expiry):
+    """One downstream, 101 origins. Keep the remote write halves open after FIN."""
+    ctl, mixed = free_ports(2)
+    config = f"""
+mixed-port: {mixed}
+log-level: silent
+find-process-mode: off
+authentication: ["alice:local", "bob:local"]
+rules: ["MATCH,DIRECT"]
+"""
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, config, ctl, mixed))
+        client = stack.enter_context(socket.create_connection((LOOPBACK, mixed), timeout=4))
+        reader = stack.enter_context(client.makefile("rb"))
+        origins = [stack.enter_context(socket.create_server((LOOPBACK, 0))) for _ in range(101)]
+        reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+        def begin(index, peer=None, user="alice"):
+            listener = origins[index]
+            target = f"{LOOPBACK}:{listener.getsockname()[1]}"
+            client.sendall(message(target, f"/{index}", user))
+            if peer is None:
+                listener.settimeout(4)
+                peer = stack.enter_context(listener.accept()[0])
+                peer.settimeout(4)
+            with peer.makefile("rb") as incoming:
+                assert incoming.readline() == f"GET /{index} HTTP/1.1\r\n".encode()
+                http.client.parse_headers(incoming)
+            return peer
+
+        def exchange(index, peer=None, user="alice"):
+            peer = begin(index, peer, user)
+            peer.sendall(reply)
+            assert response(reader)[::2] == (200, b"ok")
+            return peer
+
+        first = time.monotonic()
+        peers = [exchange(i) for i in range(100)]
+        exchange(0, peers[0])  # promote the oldest before crossing the bound
+        peers.append(exchange(100))
+        assert peers.pop(1).recv(1) == b"", "least-recently used origin not retired"
+        assert not select.select(peers, [], [], 0)[0], "an unrelated origin was evicted"
+        if expiry:
+            # A partial response is active, not idle. Its body and its next
+            # request must both survive the other origins' real deadlines.
+            active = begin(0, peers[0])
+            active.sendall(reply[:-1])
+            for peer in peers[1:]:
+                peer.settimeout(max(0.1, first + 96 - time.monotonic()))
+                assert peer.recv(1) == b""
+                assert 89 <= time.monotonic() - first < 96
+            active.sendall(reply[-1:])
+            assert response(reader)[::2] == (200, b"ok")
+        exchange(0, peers[0])
+        other = exchange(0, user="bob")
+        for peer in peers:
+            peer.settimeout(4)
+            assert peer.recv(1) == b"", "previous identity retained an upstream"
+        exchange(0, other, "bob")
+    print(f"{binary}: HTTP global idle bound, LRU, identity change and reuse passed (real expiry={expiry})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--idle-expiry", action="store_true", help="wait for the actual 90-second idle timeout")
     args = parser.parse_args()
     with ExitStack() as stack:
         ca, key = stack.enter_context(provider["loopback_certificate"]())
@@ -205,6 +271,9 @@ def main():
             stack.enter_context(serving(origin))
         for binary in (args.original, args.build):
             exercise(binary, origins, ca)
+    with ThreadPoolExecutor(2) as pool:
+        for job in [pool.submit(idle_origins, binary, args.idle_expiry) for binary in (args.original, args.build)]:
+            job.result()
 
 
 if __name__ == "__main__":

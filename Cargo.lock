@@ -3737,6 +3737,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "lru",
  "mahoro-common",
  "mahoro-core",
  "mahoro-dns",

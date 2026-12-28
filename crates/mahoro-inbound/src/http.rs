@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use base64::Engine as _;
@@ -26,7 +26,7 @@ use mahoro_net::auth::AuthStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 
-use forward::{Body, ForwardClient, set_destination};
+use forward::{Body, Pool, set_destination};
 
 pub use crate::ProxyRoute as HttpRoute;
 
@@ -84,6 +84,7 @@ where
         tunnel,
         auth: auth.filter(|store| !store.is_empty()),
         session: Mutex::default(),
+        pool: OnceLock::new(),
         executor,
     };
     let connection = async {
@@ -116,13 +117,13 @@ struct Proxy<'a> {
     tunnel: Arc<Tunnel>,
     auth: Option<&'a AuthStore>,
     session: Mutex<Session>,
+    pool: OnceLock<Arc<Pool>>,
     executor: forward::Executor,
 }
 
 #[derive(Default)]
 struct Session {
     authenticated: bool,
-    forward_client: Option<(String, ForwardClient)>,
     upgrade: Option<BoxFuture<'static, ()>>,
 }
 
@@ -155,11 +156,19 @@ impl Proxy<'_> {
                 .map_or(authority.as_str(), |(_, host)| host)
         };
         let host = HeaderValue::from_str(host_header).expect("authority is a valid header value");
+        let pool = self
+            .pool
+            .get_or_init(|| Pool::new(self.tunnel.clone(), &self.inbound, self.executor.clone()));
+        let origin = (uri.scheme_str() == Some("https"), authority.clone());
+        let client = pool.checkout(user, origin);
         let upgrade = is_upgrade.then(|| hyper::upgrade::on(&mut request));
         prepare_request(request.headers_mut(), host, is_upgrade);
 
-        let client = self.forward_client(user);
-        match client.request(request.map(BodyExt::boxed_unsync)).await {
+        match client
+            .inner
+            .request(request.map(BodyExt::boxed_unsync))
+            .await
+        {
             Ok(mut response) => {
                 if let Some(downstream) = upgrade
                     && response.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -191,7 +200,11 @@ impl Proxy<'_> {
                     response.headers_mut(),
                     keep_alive && (has_length || !origin_closed),
                 );
-                response.map(BodyExt::boxed_unsync)
+                if origin_closed || !keep_alive {
+                    response.map(BodyExt::boxed_unsync)
+                } else {
+                    response.map(|body| client.recycle_after(body))
+                }
             }
             Err(_) => error_response(version, StatusCode::BAD_GATEWAY, keep_alive),
         }
@@ -222,21 +235,6 @@ impl Proxy<'_> {
             .ok_or(StatusCode::FORBIDDEN)?;
         session.authenticated = true;
         Ok(user)
-    }
-
-    fn forward_client(&self, user: String) -> ForwardClient {
-        let mut session = self.session.lock().expect("session lock");
-        if let Some((name, client)) = &session.forward_client
-            && name == &user
-        {
-            return client.clone();
-        }
-        // An upstream pool belongs to one identity so changing users reruns routing.
-        let mut metadata = self.inbound.clone();
-        metadata.in_user.clone_from(&user);
-        let client = forward::client(self.tunnel.clone(), metadata, self.executor.clone());
-        session.forward_client = Some((user, client.clone()));
-        client
     }
 
     fn connect(&self, mut request: Request<Incoming>, user: String) -> Response<Body> {

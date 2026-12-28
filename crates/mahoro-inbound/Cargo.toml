@@ -31,6 +31,7 @@ httpdate = "1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 ipnet = "2"
+lru.workspace = true
 mahoro-common.workspace = true
 mahoro-core.workspace = true
 mahoro-dns.workspace = true
