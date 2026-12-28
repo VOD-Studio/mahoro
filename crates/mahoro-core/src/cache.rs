@@ -36,9 +36,14 @@ pub const SCRIPT_STORE_VALUE_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum total byte budget across all entries in `script_store` (16 MiB).
 pub const SCRIPT_STORE_TOTAL_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Embedded `redb` page cache limit (4 MiB instead of `redb`'s 1 GiB default).
-#[cfg(feature = "embed")]
-const EMBED_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
+// A busy ledger must not grow redb's page cache to its 1 GiB default.
+const PAGE_CACHE_BYTES: usize = if cfg!(feature = "embed") {
+    4 * 1024 * 1024
+} else if cfg!(feature = "low-memory") {
+    8 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
 
 pub mod ledger;
 
@@ -152,8 +157,8 @@ impl fmt::Debug for CacheStore {
 impl CacheStore {
     /// Opens or creates a `redb` cache file at `path`.
     ///
-    /// Matches mihomo's `initCache()` recovery behavior: if an existing file is corrupt
-    /// or has an incompatible format/version, it is removed and recreated cleanly.
+    /// Quarantine a corrupt database before recreating it. Lock, I/O and
+    /// upgrade errors must never detach a live or recoverable database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheError> {
         Self::open_disk(path.as_ref(), Some(AtomicBool::new(true)))
     }
@@ -168,22 +173,25 @@ impl CacheStore {
     #[cfg(feature = "embed")]
     pub fn in_memory() -> Result<Self, CacheError> {
         let db = Database::builder()
-            .set_cache_size(EMBED_CACHE_SIZE_BYTES)
+            .set_cache_size(PAGE_CACHE_BYTES)
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Self::initialize(db, None, None)
     }
 
     fn create_disk_db(path: &Path) -> Result<Database, redb::DatabaseError> {
-        #[cfg(feature = "embed")]
-        {
-            Database::builder()
-                .set_cache_size(EMBED_CACHE_SIZE_BYTES)
-                .create(path)
-        }
-        #[cfg(not(feature = "embed"))]
-        {
-            Database::create(path)
+        Database::builder()
+            .set_cache_size(PAGE_CACHE_BYTES)
+            .create(path)
+    }
+
+    fn corrupt(error: &redb::DatabaseError) -> bool {
+        match error {
+            redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+            redb::DatabaseError::Storage(redb::StorageError::Io(error)) => {
+                error.kind() == io::ErrorKind::InvalidData
+            }
+            _ => false,
         }
     }
 
@@ -196,11 +204,20 @@ impl CacheStore {
 
         let db = match Self::create_disk_db(path) {
             Ok(db) => db,
-            // 只有普通缓存可以删除并重建文件，否则文件占用等错误也会抹掉已有选择。
-            Err(first_err) if store_selected.is_some() && path.exists() => {
-                let _ = std::fs::remove_file(path);
+            Err(error) if store_selected.is_some() && Self::corrupt(&error) => {
+                if !path.symlink_metadata()?.is_file() {
+                    return Err(CacheError::Db(error.to_string()));
+                }
+                // A hard link claims the single recovery slot without overwriting
+                // an earlier backup. Only the winning opener may unlink the name.
+                let backup = path.with_added_extension("corrupt");
+                std::fs::hard_link(path, &backup).map_err(|err| {
+                    CacheError::Db(format!("{error}; preserve {}: {err}", backup.display()))
+                })?;
+                eprintln!("cache: {error}; preserved original at {}", backup.display());
+                std::fs::remove_file(path)?;
                 Self::create_disk_db(path)
-                    .map_err(|err| CacheError::Db(format!("{first_err}; recreate: {err}")))?
+                    .map_err(|err| CacheError::Db(format!("recreate {}: {err}", path.display())))?
             }
             Err(err) => return Err(CacheError::Db(err.to_string())),
         };
@@ -545,8 +562,8 @@ impl CacheStore {
         let raw = guard.value();
         let Some((_ts, payload)) = decode_storage_value(raw) else {
             // The snapshot may predate a successful replacement of this key.
-            let _ = self.remove_storage_entry(key, Some(raw));
-            return Ok(None);
+            self.remove_storage_entry(key, Some(raw))?;
+            return Err(CacheError::Db("malformed storage entry".into()));
         };
         Ok(Some(payload.to_vec()))
     }
@@ -564,9 +581,6 @@ impl CacheStore {
                 "storage payload exceeds 1 MiB limit",
             ));
         }
-        let now_nanos = current_unix_nanos();
-        let encoded = encode_storage_value(now_nanos, data);
-
         let write_txn = self
             .db
             .begin_write()
@@ -576,6 +590,9 @@ impl CacheStore {
                 .open_table(TABLE_STORAGE)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
 
+            // Serialize logical write order with the redb transaction. A wall
+            // clock rollback must not make a new write the next eviction victim.
+            let mut timestamp = current_unix_nanos();
             let mut existing: Vec<(String, u128, usize)> = Vec::new();
             let mut corrupted: Vec<String> = Vec::new();
             let mut used_size: usize = 0;
@@ -586,6 +603,7 @@ impl CacheStore {
                 let k_str = k.value().to_string();
                 match decode_storage_value(v.value()) {
                     Some((ts, payload)) => {
+                        timestamp = timestamp.max(ts.saturating_add(1));
                         if k_str != key {
                             used_size += payload.len();
                             entry_count += 1;
@@ -596,13 +614,21 @@ impl CacheStore {
                 }
             }
 
+            if !corrupted.is_empty() {
+                eprintln!(
+                    "cache: removing {} malformed storage entries",
+                    corrupted.len()
+                );
+            }
             for bad in corrupted {
                 let _ = table
                     .remove(bad.as_str())
                     .map_err(|e| CacheError::Db(e.to_string()))?;
             }
 
-            existing.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            if used_size + data.len() > STORAGE_SIZE_LIMIT || entry_count >= MAX_STORAGE_ENTRIES {
+                existing.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            }
 
             for (old_key, _ts, old_len) in existing {
                 if used_size + data.len() <= STORAGE_SIZE_LIMIT && entry_count < MAX_STORAGE_ENTRIES
@@ -616,6 +642,7 @@ impl CacheStore {
                 entry_count = entry_count.saturating_sub(1);
             }
 
+            let encoded = encode_storage_value(timestamp, data);
             table
                 .insert(key, encoded.as_slice())
                 .map_err(|e| CacheError::Db(e.to_string()))?;
@@ -1110,8 +1137,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        Arc, CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT, TABLE_STORAGE,
-        encode_storage_value,
+        Arc, CacheStore, DEFAULT_CACHE_FILENAME, EtagWithHash, STORAGE_KEY_SIZE_LIMIT,
+        STORAGE_SIZE_LIMIT, TABLE_STORAGE, encode_storage_value,
     };
 
     fn unique_temp_db(label: &str) -> PathBuf {
@@ -1267,6 +1294,25 @@ mod tests {
     }
 
     #[test]
+    fn clock_rollback_does_not_evict_newer_storage_writes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CacheStore::open(dir.path().join(DEFAULT_CACHE_FILENAME)).unwrap();
+        let txn = store.db.begin_write().unwrap();
+        let future = super::current_unix_nanos() + 86_400_000_000_000;
+        txn.open_table(TABLE_STORAGE)
+            .unwrap()
+            .insert("old", encode_storage_value(future, b"x").as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        store.set_storage("new", b"y").unwrap();
+        store
+            .set_storage("large", &vec![0; STORAGE_SIZE_LIMIT - 1])
+            .unwrap();
+        assert!(store.get_storage("old").unwrap().is_none());
+        assert_eq!(store.get_storage("new").unwrap().unwrap(), b"y");
+    }
+
+    #[test]
     fn stale_storage_cleanup_preserves_a_replacement() {
         let path = unique_temp_db("storage-cleanup");
         let store = CacheStore::open(&path).unwrap();
@@ -1278,7 +1324,7 @@ mod tests {
         }
         txn.commit().unwrap();
 
-        assert_eq!(store.get_storage("bad").unwrap(), None);
+        assert!(store.get_storage("bad").is_err());
         {
             let snapshot = store.db.begin_read().unwrap();
             let table = snapshot.open_table(TABLE_STORAGE).unwrap();
@@ -1296,11 +1342,31 @@ mod tests {
     }
 
     #[test]
+    fn a_second_opener_cannot_detach_the_active_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DEFAULT_CACHE_FILENAME);
+        let owner = CacheStore::open(&path).unwrap();
+        owner.set_storage("before", b"one").unwrap();
+        assert!(CacheStore::open(&path).is_err());
+        owner.set_storage("after", b"two").unwrap();
+        drop(owner);
+
+        let reopened = CacheStore::open(&path).unwrap();
+        assert_eq!(reopened.get_storage("before").unwrap().unwrap(), b"one");
+        assert_eq!(reopened.get_storage("after").unwrap().unwrap(), b"two");
+        assert!(!path.with_added_extension("corrupt").exists());
+    }
+
+    #[test]
     fn recovers_from_corrupted_cache_file() {
-        let path = unique_temp_db("corrupt");
-        std::fs::write(&path, b"not a valid redb file at all").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DEFAULT_CACHE_FILENAME);
+        let backup = path.with_added_extension("corrupt");
+        let original = b"not a valid redb file at all";
+        std::fs::write(&path, original).unwrap();
 
         let store = CacheStore::open(&path).expect("should recreate corrupt cache file");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
         store.set_selected("GLOBAL", "DIRECT").unwrap();
         assert_eq!(
             store
@@ -1311,7 +1377,10 @@ mod tests {
             Some("DIRECT")
         );
         drop(store);
-        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"second damaged file").unwrap();
+        assert!(CacheStore::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"second damaged file");
+        assert_eq!(std::fs::read(backup).unwrap(), original);
     }
 
     #[test]

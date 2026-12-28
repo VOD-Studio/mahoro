@@ -453,7 +453,7 @@ rules:
         case("get storage", "GET", "/storage/abc%2Fdef")
         case("invalid storage", "PUT", "/storage/abc%2Fdef", "bad JSON")
         long_key = "/storage/" + ("a" * 65)
-        case("ignore long storage key", "PUT", long_key, "true")
+        case("long storage key", "PUT", long_key, "true")
         case("get long storage key", "GET", long_key)
         case("oversize storage", "PUT", "/storage/large", '"' + ("x" * (1024 * 1024)) + '"')
         case("delete storage", "DELETE", "/storage/abc%2Fdef")
@@ -637,13 +637,19 @@ def main():
     failed = 0
     for name, expected in original.items():
         actual = build[name]
+        if name == "long storage key":
+            # Intentional difference: never acknowledge a write that was discarded.
+            assert expected[0] == 204, expected
+            assert actual[::2] == (400, {"message": "storage key exceeds 64-byte limit"}), actual
+            continue
         if expected != actual:
             failed += 1
             def lines(value):
                 return json.dumps(value, indent=2, sort_keys=True).splitlines()
             print(f"FAIL {name}")
             print("\n".join(difflib.unified_diff(lines(expected), lines(actual), fromfile="mihomo", tofile="mahoro", lineterm="")))
-    print(f"External Controller parity {len(original) - failed}/{len(original)}")
+    print(f"External Controller parity {len(original) - 1 - failed}/{len(original) - 1}; "
+          "long storage key rejection verified separately")
     verify_generators(args.original, args.build)
     return bool(failed)
 

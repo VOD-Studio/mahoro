@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use mahoro_common::constant::LogLevel;
-use mahoro_core::cache::{STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
+use mahoro_core::cache::{CacheError, CacheStore, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
 use mahoro_core::config::{RawConfig, RawCors, RawTuicServer, RawTun, tun_inet4_address};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
@@ -839,16 +839,48 @@ async fn disable_rules(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_storage(State(state): State<Controller>, Path(key): Path<String>) -> Response {
-    let data = state
+async fn storage<T: Send + 'static>(
+    state: &Controller,
+    operation: impl FnOnce(&CacheStore) -> Result<T, CacheError> + Send + 'static,
+) -> Result<T, ApiError> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let cache = state
         .tunnel()
         .cache()
-        .and_then(|cache| cache.get_storage(&key).ok().flatten());
-    (
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
+    let slot = SLOTS
+        .try_acquire()
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage busy"))?;
+    // redb can wait for its writer or disk. A cancelled request must not free
+    // admission while its blocking worker still owns the transaction.
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        operation(&cache)
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result.map_err(|error| error.to_string()))
+    .map_err(|error| {
+        state.log_formatted(
+            LogLevel::Error,
+            "storage operation failed: {error}",
+            format!("storage operation failed: {error}"),
+        );
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage operation failed")
+    })
+}
+
+async fn get_storage(
+    State(state): State<Controller>,
+    Path(key): Path<String>,
+) -> Result<Response, ApiError> {
+    let data = storage(&state, move |cache| cache.get_storage(&key)).await?;
+    Ok((
         [(header::CONTENT_TYPE, "application/json")],
         data.unwrap_or_else(|| b"null".to_vec()),
     )
-        .into_response()
+        .into_response())
 }
 
 async fn put_storage(
@@ -868,24 +900,22 @@ async fn put_storage(
     if body.len() > STORAGE_SIZE_LIMIT {
         return Err(too_large());
     }
-    if key.len() <= STORAGE_KEY_SIZE_LIMIT
-        && let Some(cache) = state.tunnel().cache()
-        && let Err(error) = cache.set_storage(&key, &body)
-    {
-        state.log_formatted(
-            LogLevel::Warning,
-            "storage write failed: {error}",
-            format!("storage write failed: {error}"),
-        );
+    if key.len() > STORAGE_KEY_SIZE_LIMIT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "storage key exceeds 64-byte limit",
+        ));
     }
+    storage(&state, move |cache| cache.set_storage(&key, &body)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_storage(State(state): State<Controller>, Path(key): Path<String>) -> StatusCode {
-    if let Some(cache) = state.tunnel().cache() {
-        let _ = cache.delete_storage(&key);
-    }
-    StatusCode::NO_CONTENT
+async fn delete_storage(
+    State(state): State<Controller>,
+    Path(key): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    storage(&state, move |cache| cache.delete_storage(&key)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -902,6 +932,28 @@ mod tests {
 
         fn apply(&self, _change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_storage_never_acknowledges_writes_or_reports_missing_keys() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        for method in [Method::PUT, Method::GET, Method::DELETE] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/storage/setting")
+                .body(axum::body::Body::from("true"))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
         }
     }
 
