@@ -664,80 +664,78 @@ async fn serve_controlled(
         .await;
 
     stats.set_controller_active(servers.active());
-    if let Err(error) = signals.ready(&executor, &servers).await {
-        stats.close_all();
-        servers.stop().await;
-        executor.stop_tun().await;
-        return Err(error);
-    }
     let mut background_tasks = JoinSet::new();
-    let log_controller = controller.clone();
-    background_tasks.spawn(async move {
-        while let Some((level, message)) = outbound_events.recv().await {
-            log_controller.forward_log(level, message);
-        }
-    });
-    let ticker_stats = stats.clone();
-    background_tasks.spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await;
-        loop {
+    // Once the controller is reachable, even startup and signal errors must
+    // pass through the same terminal barrier as a normal shutdown.
+    let outcome = async {
+        signals.ready(&executor, &servers).await?;
+        let log_controller = controller.clone();
+        background_tasks.spawn(async move {
+            while let Some((level, message)) = outbound_events.recv().await {
+                log_controller.forward_log(level, message);
+            }
+        });
+        let ticker_stats = stats.clone();
+        background_tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
-            ticker_stats.tick();
+            loop {
+                ticker.tick().await;
+                ticker_stats.tick();
+            }
+        });
+        if executor.current().raw.geo_auto_update {
+            let executor = executor.clone();
+            let controller = controller.clone();
+            background_tasks.spawn(async move { executor.run_geo_updater(&controller).await });
         }
-    });
-    if executor.current().raw.geo_auto_update {
-        let executor = executor.clone();
-        let controller = controller.clone();
-        background_tasks.spawn(async move { executor.run_geo_updater(&controller).await });
-    }
-    let ntp_executor = executor.clone();
-    let ntp_controller = controller.clone();
-    background_tasks.spawn(async move { ntp_executor.run_ntp(&ntp_controller).await });
-    if let Err(error) = run_script(settings.flags.value("post-up")).await {
-        log_line("fatal", &format!("post-up script error: {error}"));
-        return Err(String::new());
-    }
+        let ntp_executor = executor.clone();
+        let ntp_controller = controller.clone();
+        background_tasks.spawn(async move { ntp_executor.run_ntp(&ntp_controller).await });
+        if let Err(error) = run_script(settings.flags.value("post-up")).await {
+            log_line("fatal", &format!("post-up script error: {error}"));
+            return Err(String::new());
+        }
 
-    let restart = loop {
-        tokio::select! {
-            Some(executable) = restart_requests.recv() => break Some(executable),
-            signal = signals.next() => match signal? {
-                DaemonSignal::Shutdown => break None,
-                #[cfg(unix)]
-                DaemonSignal::Reload => match executor.reload_from_source(&settings.flags).await {
-                    Ok(raw) => {
-                        let options = raw.tcp_listen_options();
-                        stats.set_controller_active(true);
-                        servers.replace(&settings.home, raw, &controller, options).await;
-                        stats.set_controller_active(servers.active());
-                        controller.log(LogLevel::Info, "Configuration reloaded");
-                    }
-                    Err(error) => {
-                        if let Some(book) = stats.logbook() {
-                            book.record(mahoro_core::cache::logbook::Kind::ReloadFailed);
+        loop {
+            tokio::select! {
+                Some(executable) = restart_requests.recv() => break Ok(Some(executable)),
+                signal = signals.next() => match signal? {
+                    DaemonSignal::Shutdown => break Ok(None),
+                    #[cfg(unix)]
+                    DaemonSignal::Reload => match executor.reload_from_source(&settings.flags).await {
+                        Ok(raw) => {
+                            let options = raw.tcp_listen_options();
+                            stats.set_controller_active(true);
+                            servers.replace(&settings.home, raw, &controller, options).await;
+                            stats.set_controller_active(servers.active());
+                            controller.log(LogLevel::Info, "Configuration reloaded");
                         }
-                        controller.log(LogLevel::Error, format!("Parse config error: {error}"));
-                    }
+                        Err(error) => {
+                            if let Some(book) = stats.logbook() {
+                                book.record(mahoro_core::cache::logbook::Kind::ReloadFailed);
+                            }
+                            controller.log(LogLevel::Error, format!("Parse config error: {error}"));
+                        }
+                    },
                 },
-            },
-            () = servers.wait_for_exit(&controller) => stats.set_controller_active(servers.active()),
+                () = servers.wait_for_exit(&controller) => stats.set_controller_active(servers.active()),
+            }
         }
-    };
-    background_tasks.shutdown().await;
-    if let Some(watchdog) = executor.current().tunnel.watchdog() {
-        watchdog.stop();
     }
-    stats.close_all();
-    if restart.is_some() {
+    .await;
+    background_tasks.shutdown().await;
+    if matches!(outcome, Ok(Some(_))) {
         // Drain HTTP replies before releasing the listeners and replacing the process.
         servers.drain(Duration::from_secs(2)).await;
     }
     servers.stop().await;
-    executor.stop_tun().await;
-    #[cfg(target_os = "linux")]
-    executor.stop_firewall().await?;
+    let shutdown = executor.shutdown().await;
+    if let Some(watchdog) = executor.current().tunnel.watchdog() {
+        watchdog.stop();
+    }
+    stats.close_all();
     if let Some(ledger) = stats.ledger()
         && ledger.shutdown().await.is_err()
     {
@@ -746,6 +744,8 @@ async fn serve_controlled(
     if let Some(book) = stats.logbook() {
         book.stop();
     }
+    let restart = outcome?;
+    shutdown?;
     if restart.is_none()
         && let Err(error) = run_script(settings.flags.value("post-down")).await
     {

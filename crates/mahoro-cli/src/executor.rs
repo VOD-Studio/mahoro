@@ -68,11 +68,16 @@ fn logs(sender: &mpsc::Sender<(LogLevel, String)>) -> runtime::Logs<'_> {
     }
 }
 
+struct ListenerState {
+    tasks: ListenerTasks,
+    shutting_down: bool,
+}
+
 #[derive(Clone)]
 pub struct Executor {
     live: Arc<watch::Sender<Arc<Live>>>,
     service: runtime::Live,
-    listeners: Arc<Mutex<ListenerTasks>>,
+    listeners: Arc<Mutex<ListenerState>>,
     udp_sessions: SocksUdpSessions,
     dns: Arc<Mutex<DnsListeners>>,
     tunnels: Arc<Mutex<TunnelListeners>>,
@@ -246,7 +251,10 @@ impl Executor {
         let executor = Self {
             live: sender,
             service,
-            listeners: Arc::new(Mutex::new(listeners)),
+            listeners: Arc::new(Mutex::new(ListenerState {
+                tasks: listeners,
+                shutting_down: false,
+            })),
             udp_sessions,
             dns: Arc::new(Mutex::new(dns)),
             tunnels: Arc::new(Mutex::new(tunnels)),
@@ -271,8 +279,21 @@ impl Executor {
         Ok(executor)
     }
 
-    async fn apply_change(&self, change: ConfigChange) -> Result<(), String> {
-        let mut listeners = self.listeners.lock().await;
+    // Controller writes outlive their HTTP requests. Check for terminal shutdown
+    // under the same lock that serializes each complete configuration change.
+    async fn lock_config(&self) -> Result<tokio::sync::MutexGuard<'_, ListenerState>, String> {
+        let state = self.listeners.lock().await;
+        if state.shutting_down {
+            return Err("executor is shutting down".to_owned());
+        }
+        Ok(state)
+    }
+
+    async fn apply_change(
+        &self,
+        listeners: &mut ListenerTasks,
+        change: ConfigChange,
+    ) -> Result<(), String> {
         let old = self.current();
         match change {
             ConfigChange::Patch(mut patch) => {
@@ -298,8 +319,7 @@ impl Executor {
                 }
                 let mut live = Live::new(raw, old.tunnel.clone())?;
                 live.sniffing_configured = configured;
-                self.replace_listeners(&mut listeners, live, false, true)
-                    .await?;
+                self.replace_listeners(listeners, live, false, true).await?;
                 self.update_global_proxies().await;
                 if tun_patched {
                     self.update_tun().await;
@@ -345,11 +365,7 @@ impl Executor {
                     raw.lan_disallowed_ips
                         .clone_from(&old.raw.lan_disallowed_ips);
                 }
-                self.reload(&mut listeners, config, &old, force).await?;
-                drop(bytes);
-                drop(old);
-                drop(listeners);
-                crate::trim_allocator();
+                self.reload(listeners, config, &old, force).await?;
                 Ok(())
             }
         }
@@ -360,7 +376,7 @@ impl Executor {
         &self,
         flags: &crate::flags::Flags,
     ) -> Result<Arc<RawConfig>, String> {
-        let mut listeners = self.listeners.lock().await;
+        let mut state = self.lock_config().await?;
         let bytes = self.source.read().map_err(|error| error.to_string())?;
         let old = self.current();
         let mut config = old
@@ -369,10 +385,10 @@ impl Executor {
             .map_err(|error| error.to_string())?;
         flags.overrides(&mut config.raw);
         crate::check_controller(&config.raw)?;
-        let raw = self.reload(&mut listeners, config, &old, true).await?;
+        let raw = self.reload(&mut state.tasks, config, &old, true).await?;
         drop(bytes);
         drop(old);
-        drop(listeners);
+        drop(state);
         crate::trim_allocator();
         Ok(raw)
     }
@@ -384,7 +400,7 @@ impl Executor {
         enabled: Option<bool>,
         refresh: bool,
     ) -> Result<mahoro_core::script::ModuleSummary, (u16, String)> {
-        let _listeners = self.listeners.lock().await;
+        let _config = self.lock_config().await.map_err(|error| (503, error))?;
         let current = self.current();
         let mut raw = (*current.raw).clone();
         let Some(entry) = raw.modules.iter_mut().find(|m| m.name == name) else {
@@ -598,17 +614,15 @@ impl Executor {
             .await;
     }
 
-    /// Stops the top-level and named TUN interfaces.
-    pub(crate) async fn stop_tun(&self) {
-        let _listeners = self.listeners.lock().await;
+    /// Finish any active write and reject queued writes before releasing system resources.
+    pub(crate) async fn shutdown(&self) -> Result<(), String> {
+        let mut state = self.listeners.lock().await;
+        state.shutting_down = true;
         self.named_tun.lock().await.close().await;
         self.tun.lock().await.close().await;
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn stop_firewall(&self) -> Result<(), String> {
-        let _listeners = self.listeners.lock().await;
-        self.firewall.stop().await.map_err(firewall_error)
+        #[cfg(target_os = "linux")]
+        self.firewall.stop().await.map_err(firewall_error)?;
+        Ok(())
     }
 
     async fn auto_update_ui(&self) {
@@ -628,7 +642,7 @@ impl Executor {
             .geo_updates
             .try_lock()
             .map_err(|_| "GEO database is updating, skip".to_owned())?;
-        let _config = self.listeners.lock().await;
+        let _config = self.lock_config().await?;
         let current = self.current();
         current.tunnel.update_geodata().await
     }
@@ -849,13 +863,18 @@ impl ConfigRuntime for Executor {
         let executor = self.clone();
         Box::pin(async move {
             let apply = async move {
+                let mut state = executor.lock_config().await?;
                 let reload = matches!(&change, ConfigChange::Reload { .. });
-                let result = executor.apply_change(change).await;
+                let result = executor.apply_change(&mut state.tasks, change).await;
                 if reload
                     && result.is_err()
                     && let Some(book) = executor.current().tunnel.stats().logbook()
                 {
                     book.record(mahoro_core::cache::logbook::Kind::ReloadFailed);
+                }
+                drop(state);
+                if reload && result.is_ok() {
+                    crate::trim_allocator();
                 }
                 result
             };
@@ -1069,6 +1088,50 @@ mod tests {
                 format!("mahoro-{expected}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_shutdown_rejects_spawned_and_later_config_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let source = b"tun: {enable: false, device: initial}\n";
+        let executor = Executor::start(
+            parse_and_validate_at(source, home.path()).unwrap(),
+            ConfigSource::Bytes(source.to_vec()),
+            home.path().to_owned(),
+            Arc::new(CacheStore::open(home.path().join("cache.redb")).unwrap()),
+            mpsc::channel(1).0,
+        )
+        .await
+        .unwrap();
+        let reload = || ConfigChange::Reload {
+            path: String::new(),
+            payload: "tun: {enable: false, device: refreshed}\n".to_owned(),
+            force: true,
+        };
+        executor.apply(reload()).await.unwrap();
+        let before = executor.current();
+        assert_eq!(before.raw.tun.device, "refreshed");
+
+        // On the current-thread runtime the first poll spawns the write, but
+        // shutdown takes the lock before that worker can run. Keep TUN disabled
+        // even on regression so the test never opens a real device.
+        let patch = ConfigChange::Patch(Box::new(mahoro_api::ConfigPatch {
+            tun: Some(serde_json::json!({"enable": false, "device": "queued"})),
+            ..Default::default()
+        }));
+        let (queued, shutdown) = tokio::join!(biased; executor.apply(patch), executor.shutdown());
+        shutdown.unwrap();
+        assert!(queued.is_err());
+        assert!(executor.apply(reload()).await.is_err());
+        #[cfg(unix)]
+        assert!(
+            executor
+                .reload_from_source(&crate::Flags::default())
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before.raw, &executor.current().raw));
+        assert!(Arc::ptr_eq(&before.tunnel, &executor.current().tunnel));
     }
 
     #[tokio::test]
