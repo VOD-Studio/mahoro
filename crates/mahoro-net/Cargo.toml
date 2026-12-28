@@ -36,7 +36,7 @@ tracing = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { workspace = true, features = ["net", "uio"] }
-netlink-packet-core = "0.9"
+netlink-packet-core = "1.0"
 netlink-packet-route = "0.34"
 netlink-sys = { version = "0.9", features = ["tokio_socket"] }
 
