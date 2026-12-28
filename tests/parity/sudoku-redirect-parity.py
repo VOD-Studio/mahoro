@@ -106,7 +106,8 @@ def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
             "proxy-groups": [{"name": "Choose", "type": "select", "proxies": [mode]}],
             "rules": ["MATCH,Choose"],
         }
-        env = proxy["PROXY_ENV"]
+        # A previous peer's NO_PROXY override must not bypass the poll fixture.
+        env = proxy["PROXY_ENV"].copy()
         # The cover host uses the environment proxy. The redirected loopback
         # authority must bypass it and must never receive proxy credentials.
         forward_proxy = None
