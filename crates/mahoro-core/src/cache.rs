@@ -500,10 +500,10 @@ impl CacheStore {
     }
 
     // -------------------------------------------------------------------------
-    // `storage` table (External Controller `/storage/{key}` with 1 MiB LRU cap)
+    // `storage` table (External Controller `/storage/{key}` with a 1 MiB cap)
     // -------------------------------------------------------------------------
 
-    /// Reads the raw bytes stored under `key` in the `/storage` table.
+    /// Reads `/storage` without refreshing the entry's write timestamp, as in Mihomo.
     pub fn get_storage(&self, key: &str) -> Result<Option<Vec<u8>>, CacheError> {
         let read_txn = self
             .db
@@ -517,17 +517,15 @@ impl CacheStore {
         };
         let raw = guard.value();
         let Some((_ts, payload)) = decode_storage_value(raw) else {
-            drop(guard);
-            drop(table);
-            drop(read_txn);
-            let _ = self.delete_storage(key);
+            // The snapshot may predate a successful replacement of this key.
+            let _ = self.remove_storage_entry(key, Some(raw));
             return Ok(None);
         };
         Ok(Some(payload.to_vec()))
     }
 
-    /// Stores `data` under `key`, evicting oldest entries to stay within mihomo's
-    /// 1 MiB byte budget and `MAX_STORAGE_ENTRIES` cap.
+    /// Stores `data` under `key`, evicting by oldest write time (then by key)
+    /// to stay within Mihomo's 1 MiB byte budget and `MAX_STORAGE_ENTRIES` cap.
     pub fn set_storage(&self, key: &str, data: &[u8]) -> Result<(), CacheError> {
         if key.len() > STORAGE_KEY_SIZE_LIMIT {
             return Err(CacheError::LimitExceeded(
@@ -603,6 +601,10 @@ impl CacheStore {
 
     /// Removes `key` from the `/storage` table if present.
     pub fn delete_storage(&self, key: &str) -> Result<(), CacheError> {
+        self.remove_storage_entry(key, None)
+    }
+
+    fn remove_storage_entry(&self, key: &str, expected: Option<&[u8]>) -> Result<(), CacheError> {
         let write_txn = self
             .db
             .begin_write()
@@ -611,6 +613,14 @@ impl CacheStore {
             let mut table = write_txn
                 .open_table(TABLE_STORAGE)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
+            if let Some(expected) = expected
+                && table
+                    .get(key)
+                    .map_err(|e| CacheError::Db(e.to_string()))?
+                    .is_none_or(|entry| entry.value() != expected)
+            {
+                return Ok(());
+            }
             let _ = table
                 .remove(key)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
@@ -1065,11 +1075,15 @@ fn decode_storage_value(raw: &[u8]) -> Option<(u128, &[u8])> {
 #[cfg(test)]
 mod tests {
     use mahoro_common::atomic::AtomicU64;
+    use redb::{ReadableDatabase, ReadableTable};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use super::{Arc, CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
+    use super::{
+        Arc, CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT, TABLE_STORAGE,
+        encode_storage_value,
+    };
 
     fn unique_temp_db(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1193,6 +1207,63 @@ mod tests {
         );
         drop(reopened);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn storage_reads_do_not_change_write_order_eviction() {
+        let path = unique_temp_db("storage-eviction");
+        let store = CacheStore::open(&path).unwrap();
+        // Fixed timestamps, deliberately opposite to key order.
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(TABLE_STORAGE).unwrap();
+            table
+                .insert("z-old", encode_storage_value(1, b"a").as_slice())
+                .unwrap();
+            table
+                .insert("a-new", encode_storage_value(2, b"b").as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+
+        assert_eq!(store.get_storage("z-old").unwrap().unwrap(), b"a");
+        assert_eq!(store.get_storage("missing").unwrap(), None);
+        store
+            .set_storage("large", &vec![0; STORAGE_SIZE_LIMIT - 1])
+            .unwrap();
+        assert_eq!(store.get_storage("z-old").unwrap(), None);
+        assert_eq!(store.get_storage("a-new").unwrap().unwrap(), b"b");
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stale_storage_cleanup_preserves_a_replacement() {
+        let path = unique_temp_db("storage-cleanup");
+        let store = CacheStore::open(&path).unwrap();
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(TABLE_STORAGE).unwrap();
+            table.insert("bad", b"short".as_slice()).unwrap();
+            table.insert("replaced", b"short".as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+
+        assert_eq!(store.get_storage("bad").unwrap(), None);
+        {
+            let snapshot = store.db.begin_read().unwrap();
+            let table = snapshot.open_table(TABLE_STORAGE).unwrap();
+            assert!(table.get("bad").unwrap().is_none());
+            let stale = table.get("replaced").unwrap().unwrap();
+            // Commit a legitimate write between the reader's snapshot and cleanup.
+            store.set_storage("replaced", b"valid").unwrap();
+            store
+                .remove_storage_entry("replaced", Some(stale.value()))
+                .unwrap();
+        }
+        assert_eq!(store.get_storage("replaced").unwrap().unwrap(), b"valid");
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
