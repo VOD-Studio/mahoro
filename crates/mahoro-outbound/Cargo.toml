@@ -16,7 +16,7 @@ default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn", 
 low-memory = ["mahoro-common/low-memory"]
 embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json", "tailscale?/network-monitor"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
+proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:tempfile", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-openvpn = ["dep:mahoro-tun", "dep:mahoro-openvpn", "dep:tracing"]
 proto-tailscale = ["dep:flate2", "dep:geiserx_ts_control", "dep:geiserx_ts_netstack_smoltcp_core", "dep:hyper-rustls", "dep:rustls", "dep:tailscale", "tailscale/identity-federation", "dep:url", "tokio/fs"]
@@ -68,6 +68,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 sha2 = "0.11"
 socket2.workspace = true
+tempfile = { version = "3", optional = true }
 time.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"

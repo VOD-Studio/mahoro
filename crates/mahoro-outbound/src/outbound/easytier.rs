@@ -212,10 +212,8 @@ impl Settings {
     async fn start(&self, context: &PooledDialContext) -> anyhow::Result<Arc<Core>> {
         std::fs::create_dir_all(&self.state_dir)
             .map_err(|error| anyhow::anyhow!("easytier: create state-dir: {error}"))?;
-        let id = match load_instance_id(&self.state_dir) {
-            stored if stored.is_empty() => uuid::Uuid::new_v4().to_string(),
-            stored => parse_instance_id(&stored)?,
-        };
+        let state_dir = self.state_dir.clone();
+        let id = tokio::task::spawn_blocking(move || load_instance_id(&state_dir)).await??;
         let toml = config::bind_instance_identity(&self.config, &id, &self.instance_name);
         let mut options: DialOptions = context.context().dialer.default_options().clone();
         if self.interface.is_some() {
@@ -236,17 +234,42 @@ impl Settings {
         adapters.events = events.clone();
         adapters.config.set_smoltcp_stack(true);
         let core = CoreInstance::from_toml(TomlConfig::new_from_str(&toml)?, adapters)?;
-        write_instance_id(&self.state_dir, &id)?;
         core.start().await?;
         events.started(&id);
         Ok(core)
     }
 }
 
-fn load_instance_id(state_dir: &Path) -> String {
-    std::fs::read_to_string(state_dir.join(INSTANCE_ID_FILE))
-        .map(|contents| contents.trim().to_owned())
-        .unwrap_or_default()
+fn load_instance_id(state_dir: &Path) -> anyhow::Result<String> {
+    use std::io::{Read, Write};
+
+    let path = state_dir.join(INSTANCE_ID_FILE);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut staged = tempfile::NamedTempFile::new_in(state_dir)?;
+            writeln!(staged, "{id}")?;
+            staged.as_file().sync_all()?;
+            match staged.persist_noclobber(&path) {
+                Ok(_) => return Ok(id),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_file() => anyhow::bail!("instance_id is not a regular file"),
+        Ok(_) => {}
+    }
+    // A concurrent creator won, or we are restarting. Never rewrite a valid
+    // identity or treat an unreadable one as permission to invent a new ID.
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(129)
+        .read_to_string(&mut text)?;
+    if text.len() > 128 {
+        anyhow::bail!("instance_id exceeds 128 bytes");
+    }
+    parse_instance_id(&text)
 }
 
 /// The EasyTier Go host's `parseInstanceUUID`: 32 hex digits, dashes optional.
@@ -261,17 +284,6 @@ fn parse_instance_id(text: &str) -> anyhow::Result<String> {
             .map_err(|_| anyhow::anyhow!("invalid EasyTier instance ID {text:?}"))?;
     }
     Ok(uuid::Uuid::from_bytes(bytes).to_string())
-}
-
-fn write_instance_id(state_dir: &Path, id: &str) -> anyhow::Result<()> {
-    let path = state_dir.join(INSTANCE_ID_FILE);
-    std::fs::write(&path, format!("{id}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 /// A running instance plus what overlay name resolution needs.
@@ -594,6 +606,32 @@ fn flag(config: &StructureDecoder<'_>, name: &str) -> Result<Option<bool>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_id_has_one_winner_and_never_replaces_unreadable_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let first = std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| load_instance_id(path).unwrap()))
+                .collect();
+            let id = load_instance_id(path).unwrap();
+            for task in tasks {
+                assert_eq!(task.join().unwrap(), id);
+            }
+            id
+        });
+        let file = path.join(INSTANCE_ID_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{first}\n")
+        );
+        for bad in [b"".as_slice(), &[0xff], &[b'0'; 129]] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(load_instance_id(path).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), bad);
+        }
+    }
 
     #[test]
     fn instance_ids_normalize_like_the_go_host() {
