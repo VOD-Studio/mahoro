@@ -4,8 +4,8 @@
 //! Produces JSON payloads wire-compatible with `/connections`, `/traffic`, and `/memory`.
 
 use mahoro_common::atomic::{AtomicI64, AtomicU64};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use dashmap::DashMap;
 use foldhash::fast::RandomState as FastRandomState;
@@ -47,6 +47,26 @@ struct TrafficStripe {
     download_temp: AtomicI64,
     upload_total: AtomicI64,
     download_total: AtomicI64,
+}
+
+struct Traffic {
+    stripes: [TrafficStripe; TRAFFIC_STRIPES],
+}
+
+impl Traffic {
+    #[inline]
+    fn push_uploaded(&self, size: i64) {
+        let stripe = &self.stripes[current_traffic_stripe()];
+        stripe.upload_temp.fetch_add(size, Ordering::Relaxed);
+        stripe.upload_total.fetch_add(size, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn push_downloaded(&self, size: i64) {
+        let stripe = &self.stripes[current_traffic_stripe()];
+        stripe.download_temp.fetch_add(size, Ordering::Relaxed);
+        stripe.download_total.fetch_add(size, Ordering::Relaxed);
+    }
 }
 
 /// Point-in-time JSON snapshot of a single tracked connection (`tunnel/statistic.TrackerInfo`).
@@ -191,7 +211,10 @@ pub struct ConnectionTracker {
     has_on_close: AtomicBool,
     on_close: Mutex<Option<CloseCallback>>,
     ledger: Option<Box<crate::cache::ledger::Recorder>>,
-    manager: Arc<ConnectionManager>,
+    // The registry owns active trackers. Share only the counters strongly so
+    // recording bytes never needs to upgrade the weak registry back-reference.
+    manager: Weak<ConnectionManager>,
+    traffic: Arc<Traffic>,
 }
 
 struct Details {
@@ -274,12 +297,10 @@ impl ConnectionTracker {
     }
 
     #[cfg(feature = "embed")]
-    fn finish_open_or_leave(&self) {
+    fn finish_open_or_leave(&self, manager: &ConnectionManager) {
         // 登记回调可以重入关闭，不能等它返回。回调结束和移出表各到达一次，由后到者通知关闭。
         if self.opened_or_removed.swap(true, Ordering::AcqRel) {
-            self.manager
-                .observer
-                .notify(|observer| observer.on_close(self));
+            manager.observer.notify(|observer| observer.on_close(self));
         }
     }
 
@@ -290,7 +311,7 @@ impl ConnectionTracker {
         }
         self.upload_total.fetch_add(bytes, Ordering::Relaxed);
         if self.push_to_manager {
-            self.manager.push_uploaded(bytes);
+            self.traffic.push_uploaded(bytes);
             if let Some(recorder) = &self.ledger {
                 recorder.upload(bytes);
             }
@@ -307,7 +328,7 @@ impl ConnectionTracker {
             if previous == 0 {
                 mahoro_common::notes::mark("first-reply", "received");
             }
-            self.manager.push_downloaded(bytes);
+            self.traffic.push_downloaded(bytes);
             if let Some(recorder) = &self.ledger {
                 recorder.download(bytes);
             }
@@ -340,7 +361,9 @@ impl ConnectionTracker {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.manager.leave(&self.id);
+        if let Some(manager) = self.manager.upgrade() {
+            manager.leave_if(&self.id, |current| std::ptr::eq(current, self));
+        }
         if self.has_on_close.load(Ordering::SeqCst) {
             let cb = self.on_close.lock().take();
             if let Some(callback) = cb {
@@ -375,7 +398,7 @@ pub struct ConnectionManager {
     logbook: arc_swap::ArcSwapOption<crate::cache::logbook::Logbook>,
     #[cfg(feature = "embed")]
     observer: ObserverSlot<dyn ConnectionObserver>,
-    traffic: Box<[TrafficStripe]>,
+    traffic: Arc<Traffic>,
     upload_blip: AtomicI64,
     download_blip: AtomicI64,
     memory: AtomicU64,
@@ -392,9 +415,9 @@ impl Default for ConnectionManager {
             ledger: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "embed")]
             observer: ObserverSlot::default(),
-            traffic: (0..TRAFFIC_STRIPES)
-                .map(|_| TrafficStripe::default())
-                .collect(),
+            traffic: Arc::new(Traffic {
+                stripes: std::array::from_fn(|_| TrafficStripe::default()),
+            }),
             upload_blip: AtomicI64::default(),
             download_blip: AtomicI64::default(),
             memory: AtomicU64::default(),
@@ -522,6 +545,7 @@ impl ConnectionManager {
     }
 
     /// Creates, registers, and returns a new [`ConnectionTracker`] with an explicit correlation UUID.
+    /// Reusing an ID replaces its registration without cancelling the previous connection.
     pub fn track_with_id(
         self: &Arc<Self>,
         id: Uuid,
@@ -580,24 +604,38 @@ impl ConnectionManager {
             has_on_close: AtomicBool::new(false),
             on_close: Mutex::new(None),
             ledger,
-            manager: Arc::clone(self),
+            manager: Arc::downgrade(self),
+            traffic: Arc::clone(&self.traffic),
         });
-        self.connections.insert(id, Arc::clone(&tracker));
+        let previous = self.connections.insert(id, Arc::clone(&tracker));
+        self.finish_removal(previous);
         #[cfg(feature = "embed")]
         {
             self.observer.notify(|observer| observer.on_open(&tracker));
-            tracker.finish_open_or_leave();
+            tracker.finish_open_or_leave(self);
         }
         tracker
     }
 
-    /// Removes a connection by ID from the active table.
+    /// Removes the current registration by ID without cancelling the connection.
     pub fn leave(&self, id: &Uuid) {
+        self.leave_if(id, |_| true);
+    }
+
+    fn leave_if(&self, id: &Uuid, matches: impl FnOnce(&ConnectionTracker) -> bool) {
+        let removed = self
+            .connections
+            .remove_if(id, |_, tracker| matches(tracker));
+        self.finish_removal(removed.map(|(_, tracker)| tracker));
+    }
+
+    // Dispatch after releasing the map shard, including when an ID was reused.
+    fn finish_removal(&self, removed: Option<Arc<ConnectionTracker>>) {
         #[cfg(not(feature = "embed"))]
-        self.connections.remove(id);
+        drop(removed);
         #[cfg(feature = "embed")]
-        if let Some((_, tracker)) = self.connections.remove(id) {
-            tracker.finish_open_or_leave();
+        if let Some(tracker) = removed {
+            tracker.finish_open_or_leave(self);
         }
     }
 
@@ -672,17 +710,13 @@ impl ConnectionManager {
     /// Adds uploaded bytes to both cumulative and per-second blip counters.
     #[inline]
     pub fn push_uploaded(&self, size: i64) {
-        let stripe = &self.traffic[current_traffic_stripe()];
-        stripe.upload_temp.fetch_add(size, Ordering::Relaxed);
-        stripe.upload_total.fetch_add(size, Ordering::Relaxed);
+        self.traffic.push_uploaded(size);
     }
 
     /// Adds downloaded bytes to both cumulative and per-second blip counters.
     #[inline]
     pub fn push_downloaded(&self, size: i64) {
-        let stripe = &self.traffic[current_traffic_stripe()];
-        stripe.download_temp.fetch_add(size, Ordering::Relaxed);
-        stripe.download_total.fetch_add(size, Ordering::Relaxed);
+        self.traffic.push_downloaded(size);
     }
 
     /// Advances the 1-second traffic window: moves `*_temp` into `*_blip` and resets `*_temp`.
@@ -690,7 +724,7 @@ impl ConnectionManager {
     pub fn tick(&self) -> TrafficBlip {
         let mut up = 0i64;
         let mut down = 0i64;
-        for stripe in &self.traffic {
+        for stripe in &self.traffic.stripes {
             up = up.wrapping_add(stripe.upload_temp.swap(0, Ordering::AcqRel));
             down = down.wrapping_add(stripe.download_temp.swap(0, Ordering::AcqRel));
         }
@@ -714,7 +748,7 @@ impl ConnectionManager {
     pub fn total(&self) -> (i64, i64) {
         let mut up = 0i64;
         let mut down = 0i64;
-        for stripe in &self.traffic {
+        for stripe in &self.traffic.stripes {
             up = up.wrapping_add(stripe.upload_total.load(Ordering::Relaxed));
             down = down.wrapping_add(stripe.download_total.load(Ordering::Relaxed));
         }
@@ -739,7 +773,7 @@ impl ConnectionManager {
 
     /// Resets all upload/download counters to zero (`Manager.ResetStatistic()`).
     pub fn reset_statistic(&self) {
-        for stripe in &self.traffic {
+        for stripe in &self.traffic.stripes {
             stripe.upload_temp.store(0, Ordering::Relaxed);
             stripe.upload_total.store(0, Ordering::Relaxed);
             stripe.download_temp.store(0, Ordering::Relaxed);
@@ -810,6 +844,112 @@ mod tests {
 
     use super::{ConnectionManager, NewTrackerParams};
 
+    fn params() -> NewTrackerParams {
+        NewTrackerParams {
+            metadata: Metadata::default(),
+            chains: Vec::new(),
+            provider_chains: Vec::new(),
+            rule: String::new(),
+            rule_payload: String::new(),
+            initial_upload: 1,
+            initial_download: 0,
+            push_to_manager: true,
+        }
+    }
+
+    #[test]
+    fn stale_close_cannot_unregister_a_reused_id() {
+        let manager = ConnectionManager::new();
+        for leave_first in [false, true] {
+            let old = manager.track(params());
+            let id = old.id();
+            if leave_first {
+                manager.leave(&id);
+            }
+            let current = manager.track_with_id(id, params());
+            assert!(!old.is_closed());
+            old.close();
+            assert!(old.is_closed());
+            assert!(Arc::ptr_eq(&manager.get(&id).unwrap(), &current));
+            assert!(!current.is_closed());
+            assert!(manager.close_connection(&current.id_string()));
+            assert!(current.is_closed());
+            assert!(manager.is_empty());
+        }
+    }
+
+    #[test]
+    fn registry_owns_abandoned_trackers_only_while_managed() {
+        let manager = ConnectionManager::new();
+        let tracker = manager.track(params());
+        let id = tracker.id();
+        let weak_tracker = Arc::downgrade(&tracker);
+        let weak_manager = Arc::downgrade(&manager);
+        drop(tracker);
+        manager.get(&id).unwrap().record_download(37);
+        assert_eq!(manager.total(), (1, 37));
+        drop(manager);
+        assert!(weak_manager.upgrade().is_none());
+        assert!(weak_tracker.upgrade().is_none());
+    }
+
+    #[test]
+    fn tracker_outliving_registry_still_cancels_once() {
+        let manager = ConnectionManager::new();
+        let tracker = manager.track(params());
+        let weak = Arc::downgrade(&manager);
+        let (cancel, cancelled) = std::sync::mpsc::channel();
+        tracker.set_on_close(move || cancel.send(()).unwrap());
+        drop(manager);
+        assert!(weak.upgrade().is_none());
+        tracker.record_upload(4);
+        assert_eq!(tracker.transfer_totals(), (5, 0));
+        tracker.close();
+        tracker.close();
+        assert_eq!(cancelled.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn replacement_notifies_removal_once_before_opening_successor() {
+        use super::{ConnectionObserver, ConnectionTracker, DialFailure};
+
+        #[derive(Default)]
+        struct Events(parking_lot::Mutex<Vec<(&'static str, i64)>>);
+
+        impl ConnectionObserver for Events {
+            fn on_open(&self, tracker: &ConnectionTracker) {
+                self.0.lock().push(("open", tracker.total().0));
+            }
+
+            fn on_close(&self, tracker: &ConnectionTracker) {
+                self.0.lock().push(("close", tracker.total().0));
+            }
+
+            fn on_dial_failure(&self, _: DialFailure<'_>) {
+                unreachable!()
+            }
+        }
+
+        let manager = ConnectionManager::new();
+        let events = Arc::new(Events::default());
+        manager.set_observer(Some(events.clone()));
+        let old = manager.track(params());
+        let current = manager.track_with_id(
+            old.id(),
+            NewTrackerParams {
+                initial_upload: 2,
+                ..params()
+            },
+        );
+        old.close();
+        current.close();
+        assert_eq!(
+            *events.0.lock(),
+            [("open", 1), ("close", 1), ("open", 2), ("close", 2)]
+        );
+    }
+
     #[test]
     fn closes_concurrent_registrations_without_holding_map_guards() {
         let manager = ConnectionManager::new();
@@ -817,16 +957,7 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..50 {
-                        let tracker = manager.track(NewTrackerParams {
-                            metadata: Metadata::default(),
-                            chains: Vec::new(),
-                            provider_chains: Vec::new(),
-                            rule: String::new(),
-                            rule_payload: String::new(),
-                            initial_upload: 1,
-                            initial_download: 0,
-                            push_to_manager: true,
-                        });
+                        let tracker = manager.track(params());
                         let manager = Arc::downgrade(&manager);
                         let id = tracker.id();
                         tracker.set_on_close(move || {
