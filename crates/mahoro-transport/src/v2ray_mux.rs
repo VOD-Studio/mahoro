@@ -9,15 +9,26 @@ use std::task::{Context, Poll, ready};
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+const STATUS_END: u8 = 3;
+const STATUS_KEEP_ALIVE: u8 = 4;
+const OPTION_DATA: u8 = 1;
+const OPTION_ERROR: u8 = 2;
 const OPEN: &[u8] = &[0, 12, 0, 0, 1, 0, 1, 0, 0, 1, 127, 0, 0, 1];
-const DATA: &[u8] = &[0, 4, 0, 0, 2, 1];
-const END: &[u8] = &[0, 4, 0, 0, 3, 0];
+const DATA: &[u8] = &[0, 4, 0, 0, 2, OPTION_DATA];
+const END: &[u8] = &[0, 4, 0, 0, STATUS_END, 0];
 const MAX_METADATA: usize = 512;
+
+enum ReadState {
+    Open,
+    Ended,
+    Failed,
+}
 
 pub struct V2rayMux<IO> {
     io: IO,
     input: BytesMut,
     payload: Bytes,
+    read_state: ReadState,
     output: Vec<u8>,
     sent: usize,
     opened: bool,
@@ -30,6 +41,7 @@ impl<IO> V2rayMux<IO> {
             io,
             input: BytesMut::new(),
             payload: Bytes::new(),
+            read_state: ReadState::Open,
             output: Vec::new(),
             sent: 0,
             opened: false,
@@ -53,27 +65,29 @@ impl<IO> V2rayMux<IO> {
             return Ok(false);
         }
         let (status, options) = (self.input[4], self.input[5]);
-        if status == 4 || options != 1 {
+        if options & OPTION_DATA != 0 {
+            let Some(size) = self.input[metadata_end..].first_chunk::<2>() else {
+                return Ok(false);
+            };
+            let payload_start = metadata_end + 2;
+            let frame_end = payload_start + usize::from(u16::from_be_bytes(*size));
+            if self.input.len() < frame_end {
+                return Ok(false);
+            }
+            let frame = self.input.split_to(frame_end);
+            if status != STATUS_KEEP_ALIVE {
+                self.payload = frame.freeze().slice(payload_start..);
+            }
+        } else {
             self.input.advance(metadata_end);
-            return Ok(true);
         }
-        let payload_start = metadata_end + 2;
-        if self.input.len() < payload_start {
-            return Ok(false);
+        if status == STATUS_END {
+            self.read_state = if options & OPTION_ERROR != 0 {
+                ReadState::Failed
+            } else {
+                ReadState::Ended
+            };
         }
-        let size = usize::from(u16::from_be_bytes([
-            self.input[metadata_end],
-            self.input[metadata_end + 1],
-        ]));
-        let frame_end = payload_start + size;
-        if self.input.len() < frame_end {
-            return Ok(false);
-        }
-        self.payload = self
-            .input
-            .split_to(frame_end)
-            .freeze()
-            .slice(payload_start..);
         Ok(true)
     }
 }
@@ -89,6 +103,13 @@ impl<IO: AsyncRead + Unpin> AsyncRead for V2rayMux<IO> {
         }
         let this = self.get_mut();
         while this.payload.is_empty() {
+            match this.read_state {
+                ReadState::Open => {}
+                ReadState::Ended => return Poll::Ready(Ok(())),
+                ReadState::Failed => {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+            }
             if this.next_frame()? {
                 continue;
             }
@@ -132,7 +153,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2rayMux<IO> {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.ended {
+        if this.ended || matches!(this.read_state, ReadState::Failed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if input.is_empty() {
@@ -173,9 +194,58 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for V2rayMux<IO> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    #[tokio::test]
+    async fn logical_end_is_eof_while_the_carrier_stays_open() {
+        let (io, mut peer) = duplex(64);
+        let mut stream = V2rayMux::new(io);
+        peer.write_all(&[DATA, b"\0\x02ok", END].concat())
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        stream
+            .read_to_end(&mut received)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"ok");
+
+        peer.write_all(&[DATA, b"\0\x01x"].concat()).await.unwrap();
+        assert_eq!(stream.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn fragmented_end_data_drains_before_eof() {
+        let (io, mut peer) = duplex(64);
+        let mut stream = V2rayMux::new(io);
+        peer.write_all(&[0, 4, 0, 0, 3, 1, 0, 2, b'a'])
+            .await
+            .unwrap();
+        assert!(stream.read_u8().now_or_never().is_none());
+        peer.write_u8(b'b').await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        assert_eq!(stream.read_u8().await.unwrap(), b'b');
+        assert_eq!(stream.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn error_end_resets_the_logical_stream() {
+        let (io, mut peer) = duplex(64);
+        let mut stream = V2rayMux::new(io);
+        peer.write_all(&[0, 4, 0, 0, 3, 2]).await.unwrap();
+        for _ in 0..2 {
+            let error = stream.read_u8().now_or_never().unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert_eq!(
+            stream.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[tokio::test]
     async fn partial_writes_preserve_the_open_data_and_end_frames() {
