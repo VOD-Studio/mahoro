@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rand::RngExt;
 
@@ -53,34 +53,65 @@ impl Line {
     }
 }
 
-static SCRIPTS: LazyLock<Mutex<HashMap<String, Arc<[Line]>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// A '?' length is shared by concurrent listeners and their live relays. The
+// registry must not own every configuration seen since the daemon started.
+type Scripts = HashMap<Arc<str>, Weak<ServerScript>>;
+static SCRIPTS: LazyLock<Mutex<Scripts>> = LazyLock::new(Mutex::default);
+
+pub(super) struct ServerScript {
+    key: Arc<str>,
+    pub(super) lines: Box<[Line]>,
+}
+
+impl Drop for ServerScript {
+    fn drop(&mut self) {
+        let mut scripts = SCRIPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A new owner may already have replaced this dying weak reference.
+        if scripts
+            .get(&self.key)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            scripts.remove(&self.key);
+        }
+    }
+}
 
 pub(super) fn client_script(script: &str) -> Result<Arc<[Line]>, String> {
-    parse_script(if script.is_empty() { DEFAULT } else { script })
+    parse_script(if script.is_empty() { DEFAULT } else { script }).map(Into::into)
 }
 
-pub(super) fn server_script(script: &str) -> Result<Arc<[Line]>, String> {
+pub(super) fn server_script(script: &str) -> Result<Arc<ServerScript>, String> {
     let script = if script.is_empty() { DEFAULT } else { script };
-    let mut scripts = SCRIPTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lines) = scripts.get(script) {
-        return Ok(lines.clone());
+    let registry = || {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(active) = registry().get(script).and_then(Weak::upgrade) {
+        return Ok(active);
     }
-    let lines = parse_script(script)?;
-    scripts.insert(script.to_owned(), lines.clone());
-    Ok(lines)
+    let lines = parse_script(script)?.into_boxed_slice();
+    let mut scripts = registry();
+    if let Some(active) = scripts.get(script).and_then(Weak::upgrade) {
+        return Ok(active);
+    }
+    let active = Arc::new(ServerScript {
+        key: script.into(),
+        lines,
+    });
+    scripts.insert(active.key.clone(), Arc::downgrade(&active));
+    Ok(active)
 }
 
-fn parse_script(script: &str) -> Result<Arc<[Line]>, String> {
-    let lines = script
+fn parse_script(script: &str) -> Result<Vec<Line>, String> {
+    script
         .replace(' ', "")
         .split(',')
         .filter(|line| !line.is_empty())
         .map(|line| parse_line(line).map_err(|error| format!("invalid script {line:?}: {error}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(lines.into())
+        .collect()
 }
 
 fn integer(input: &mut &str) -> Result<usize, String> {
@@ -139,4 +170,23 @@ fn parse_line(mut input: &str) -> Result<Line, String> {
         return Err(format!("unexpected content {input:?}"));
     }
     Ok(line)
+}
+
+#[test]
+fn reload_releases_retired_scripts_without_changing_live_frozen_lengths() {
+    let active = server_script("987?100<1,123").unwrap();
+    for index in 0..2048 {
+        let key = format!("719?50,581,{index}");
+        let listener = server_script(&key).unwrap();
+        let relay = server_script(&key).unwrap();
+        assert!(Arc::ptr_eq(&listener, &relay));
+        drop(listener);
+        assert!(Arc::ptr_eq(&relay, &server_script(&key).unwrap()));
+        drop(relay);
+        assert!(!SCRIPTS.lock().unwrap().contains_key(key.as_str()));
+    }
+    assert!(Arc::ptr_eq(
+        &active,
+        &server_script("987?100<1,123").unwrap()
+    ));
 }

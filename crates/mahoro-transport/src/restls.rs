@@ -16,7 +16,7 @@ use tokio::sync::watch;
 pub use client::{RestlsClient, RestlsStream};
 use hello::{ClientHello, Messages, RETRY_RANDOM, ServerHello};
 use records::{Direction, Reader};
-use script::{Command, Line, server_script};
+use script::{Command, ServerScript, server_script};
 
 use crate::sing_mux::MuxStream;
 
@@ -70,7 +70,7 @@ impl Session {
 
 pub struct RestlsServer {
     secret: [u8; 32],
-    script: Arc<[Line]>,
+    script: Arc<ServerScript>,
     minimum: usize,
 }
 
