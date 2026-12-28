@@ -16,11 +16,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::{Request, Server, ServerOptions, datagram_limits};
+use super::{AssocVersion, Handler, Request, Server, ServerOptions, datagram_limits};
 use crate::shadowquic::CongestionOptions;
 use crate::socks5::SocksAddr;
 use crate::tuic::go_peer::{echo, pattern};
-use crate::tuic::types::{Dialed, is_too_many_open_streams};
+use crate::tuic::types::{
+    AssocId, Dialed, Handle, UDP_ASSOCIATION_QUEUE, UdpAssociation, is_too_many_open_streams,
+};
 use crate::tuic::{UdpRelayMode, v4, v5};
 
 const TEST_UUID_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -214,6 +216,195 @@ async fn v5_cancelled_dissociate_releases_exactly_one_association() {
     assert_eq!(client.open_streams(), 1);
     let _replacement = client.associate(&dial).await.unwrap();
     assert_eq!(client.open_streams(), 2);
+}
+
+async fn udp_pair(block_writes: bool) -> (Endpoint, Dialed, Connection) {
+    let (tls, mut config, _) = quic_configs();
+    if block_writes {
+        let mut transport = TransportConfig::default();
+        transport.send_window(0);
+        config.transport_config(Arc::new(transport));
+    }
+    let server = Endpoint::server(
+        ServerConfig::with_crypto(tls),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let (dialed, peer) = client_pair(&server, &config).await;
+    (server, dialed, peer)
+}
+
+async fn association<K: AssocId, D: Default>(
+    handle: &Arc<Handle<K>>,
+    dial: &impl Fn() -> std::future::Ready<io::Result<Dialed>>,
+    first: K,
+) -> io::Result<UdpAssociation<K, D>> {
+    let slot = handle.0.connection(dial, |_| {}).await?;
+    UdpAssociation::new(handle, slot, first)
+}
+
+#[tokio::test]
+async fn exhausted_ids_roll_back_and_cancelled_close_releases_the_id_once() {
+    // Exercise an actually full namespace with two live queues, not 65,535.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Id(bool);
+    impl AssocId for Id {
+        const CAPACITY: u64 = 2;
+        fn next(self) -> Self {
+            Self(!self.0)
+        }
+        fn dissociate(self) -> Vec<u8> {
+            v5::dissociate(u16::from(self.0))
+        }
+    }
+
+    let (_server, dialed, _peer) = udp_pair(true).await;
+    let dial = dial_once(dialed);
+    let client = Handle::new(4);
+    let open = || association::<_, ()>(&client, &dial, Id(false));
+    tokio::time::pause();
+    let first = open().await.unwrap();
+    let live = open().await.unwrap();
+    assert_ne!(first.id.0, live.id.0);
+    assert!(is_too_many_open_streams(&open().await.err().unwrap()));
+    assert_eq!(client.0.open_streams(), 2);
+
+    assert!(first.close().now_or_never().is_none());
+    drop(first);
+    // A late Dissociate must not be able to retire an association reusing the same ID.
+    assert!(is_too_many_open_streams(&open().await.err().unwrap()));
+    assert_eq!(client.0.open_streams(), 2);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let replacement = open().await.unwrap();
+    assert_ne!(live.id.0, replacement.id.0);
+    assert_eq!(client.0.open_streams(), 2);
+
+    // The detached Dissociate is blocked by the same zero send window, with no caller to
+    // cancel it. Its write deadline and delayed release must both finish.
+    drop(replacement);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(client.0.open_streams(), 1);
+}
+
+#[tokio::test]
+async fn v5_overflow_preserves_fifo_and_isolates_partial_packets_and_fragments() {
+    let (_server, dialed, _peer) = udp_pair(false).await;
+    let dial = dial_once(dialed);
+    let client = Handle::new(3);
+    let open = || association::<_, v5::frag::Defragger>(&client, &dial, u16::MAX - 1);
+    let slow = open().await.unwrap();
+    let live = open().await.unwrap();
+    assert_eq!(live.id, 0);
+    let target = v5::Address::from_target("example.test", None, 53);
+    let packet = |id, n| v5::Packet::new(id, n, target.clone(), n.to_be_bytes().to_vec());
+    for n in 0..UDP_ASSOCIATION_QUEUE - 1 {
+        slow.conn
+            .deliver(slow.id, packet(slow.id, n as u16).to_bytes().into());
+    }
+    // The last admitted datagram leaves both an incomplete v5 bag and a partial command.
+    let mut fragment = packet(slow.id, 900);
+    fragment.frag_total = 2;
+    let mut bytes = fragment.to_bytes();
+    bytes.push(v5::VERSION);
+    slow.conn.deliver(slow.id, bytes.into());
+    for _ in 0..3 {
+        slow.conn
+            .deliver(slow.id, packet(slow.id, 901).to_bytes().into());
+    }
+    live.conn
+        .deliver(live.id, packet(live.id, 902).to_bytes().into());
+    let mut other = live.input.lock().await;
+    let read = v5::Packet::decode;
+    let incomplete = v5::DecodeError::is_incomplete;
+    assert_eq!(
+        other.read(read, incomplete).await.unwrap(),
+        packet(live.id, 902)
+    );
+
+    let mut input = slow.input.lock().await;
+    for n in 0..UDP_ASSOCIATION_QUEUE - 1 {
+        let received = input.read(read, incomplete).await.unwrap();
+        assert_eq!(received, packet(slow.id, n as u16));
+    }
+    let first = input.read(read, incomplete).await.unwrap();
+    assert!(input.defragger.feed(first).is_none());
+    fragment.frag_id = 1;
+    slow.conn.deliver(slow.id, fragment.to_bytes().into());
+    let error = input.read(read, incomplete).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let second = input.read(read, incomplete).await.unwrap();
+    assert_eq!(second, fragment);
+    assert!(input.defragger.feed(second).is_none());
+    slow.conn
+        .deliver(slow.id, packet(slow.id, 903).to_bytes().into());
+    assert_eq!(
+        input.read(read, incomplete).await.unwrap(),
+        packet(slow.id, 903)
+    );
+}
+
+#[tokio::test]
+async fn v4_close_discards_queued_data_and_wakes_pending_receivers() {
+    let (_server, dialed, _peer) = udp_pair(false).await;
+    let dial = dial_once(dialed);
+    let client = Handle::new(3);
+    let open = || association::<_, ()>(&client, &dial, u32::MAX);
+    let queued = open().await.unwrap();
+    let waiting = open().await.unwrap();
+    assert_eq!(waiting.id, 0);
+    let target = v4::Address::from_target("example.test", None, 53);
+    let packet = v4::Packet::new(queued.id, target, b"before".to_vec());
+    queued.conn.deliver(queued.id, packet.to_bytes().into());
+    let mut input = waiting.input.lock().await;
+    let pending = input.read(v4::Packet::decode, v4::DecodeError::is_incomplete);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    queued.close().await;
+    let mut input = queued.input.lock().await;
+    let error = input
+        .read(v4::Packet::decode, v4::DecodeError::is_incomplete)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    waiting.close().await;
+    assert_eq!(
+        pending.await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+#[tokio::test]
+async fn server_reports_one_overflow_per_gap_and_accepts_new_packets() {
+    let (_server, _dialed, peer) = udp_pair(false).await;
+    let handler = Handler::<_, u32, ()>::new((), 1373);
+    let target = SocksAddr::Domain("example.test".to_owned(), 53);
+    let deliver = |n: u16| {
+        handler.deliver(
+            7,
+            AssocVersion::V4(7),
+            UdpRelayMode::Native,
+            Arc::from(""),
+            &peer,
+            |_| Some((target.clone(), n.to_be_bytes().to_vec())),
+        )
+    };
+    let Some(Request::Udp(request)) = deliver(0) else {
+        panic!("first packet must open an association");
+    };
+    for n in 1..UDP_ASSOCIATION_QUEUE + 3 {
+        assert!(deliver(n as u16).is_none());
+    }
+    let assoc = request.association;
+    for n in 0..UDP_ASSOCIATION_QUEUE {
+        let (payload, address) = assoc.recv_from().await.unwrap();
+        assert_eq!(payload, (n as u16).to_be_bytes());
+        assert_eq!(address, target);
+    }
+    assert!(deliver(904).is_none());
+    let error = assoc.recv_from().await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(assoc.recv_from().await.unwrap().0, 904_u16.to_be_bytes());
 }
 
 #[tokio::test]

@@ -26,7 +26,8 @@ use crate::shadowquic::{CongestionOptions, configure_receive_windows};
 use crate::socks5::SocksAddr;
 
 use super::types::{
-    AssocId, Failure, QuicStream, closed_error, lock, send_datagram, send_uni_wait,
+    AssocId, Failure, PacketReceiver, PacketSender, QuicStream, closed_error, lock, send_datagram,
+    send_uni_wait,
 };
 use super::{UdpRelayMode, v4, v5};
 
@@ -34,8 +35,6 @@ use super::{UdpRelayMode, v4, v5};
 const SERVER_MAX_INCOMING_STREAMS: u32 = u32::MAX;
 /// Fallback handshake idle timeout used before starting the authentication timer.
 const HANDSHAKE_TIMEOUT_CAP: Duration = Duration::from_secs(10);
-/// Per-association incoming UDP queue depth.
-const UDP_ASSOCIATION_QUEUE: usize = 128;
 
 /// Computes `(max_udp_relay_packet_size, max_datagram_frame_size)` matching `listener/tuic/server.go`.
 #[must_use]
@@ -503,7 +502,7 @@ struct AssocSlot<D> {
 }
 
 struct ActiveAssoc {
-    sender: mpsc::Sender<(SocksAddr, Vec<u8>)>,
+    sender: PacketSender<(SocksAddr, Vec<u8>)>,
     mode: Arc<AtomicU8>,
 }
 
@@ -559,10 +558,10 @@ impl<C, K: AssocId, D: Default + Send + 'static> Handler<C, K, D> {
             return None;
         }
         let packet = assemble(&mut slot.defragger)?;
-        if let Some(active) = &slot.active {
+        if let Some(active) = &mut slot.active {
             if !active.sender.is_closed() {
                 active.mode.store(encode_mode(mode), Ordering::Relaxed);
-                let _ = active.sender.try_send(packet);
+                active.sender.deliver(packet);
                 return None;
             }
             // v4 replaces a closed slot; v5 retains the slot with its partial packets.
@@ -570,8 +569,8 @@ impl<C, K: AssocId, D: Default + Send + 'static> Handler<C, K, D> {
                 slot.write_closed = Arc::new(AtomicBool::new(false));
             }
         }
-        let (sender, receiver) = mpsc::channel(UDP_ASSOCIATION_QUEUE);
-        let _ = sender.try_send(packet);
+        let (mut sender, receiver) = PacketSender::channel();
+        sender.deliver(packet);
         let mode = Arc::new(AtomicU8::new(encode_mode(mode)));
         slot.active = Some(ActiveAssoc {
             sender,
@@ -615,7 +614,7 @@ pub struct ServerAssociation {
     mode: Arc<AtomicU8>,
     max_udp_relay_packet_size: usize,
     write_closed: Arc<AtomicBool>,
-    incoming: AsyncMutex<mpsc::Receiver<(SocksAddr, Vec<u8>)>>,
+    incoming: AsyncMutex<PacketReceiver<(SocksAddr, Vec<u8>)>>,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
@@ -627,14 +626,9 @@ pub(crate) enum AssocVersion {
 
 impl ServerAssociation {
     /// Receives the next reassembled UDP payload and target address from the client.
+    /// `WouldBlock` marks packet loss after the association's receive queue filled.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, SocksAddr)> {
-        let (target, payload) = self
-            .incoming
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(closed_error)?;
+        let (target, payload) = self.incoming.lock().await.recv().await?;
         Ok((payload, target))
     }
 

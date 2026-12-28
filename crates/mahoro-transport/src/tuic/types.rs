@@ -35,6 +35,58 @@ const CLIENT_CLOSED: &str = "tuic: client closed";
 /// `ProtocolError`, the same in both versions.
 const PROTOCOL_ERROR: u32 = 0xffff_fff0;
 
+/// Both directions queue whole deliveries, never bytes of a partially admitted packet.
+pub(super) const UDP_ASSOCIATION_QUEUE: usize = 128;
+
+/// A single writer per association, serialized by the connection's routing table. Reserve one
+/// extra slot for an ordered loss marker so a full queue never stalls other associations.
+pub(super) struct PacketSender<T> {
+    sender: mpsc::Sender<Option<T>>,
+    gap: bool,
+}
+
+pub(super) struct PacketReceiver<T>(mpsc::Receiver<Option<T>>);
+
+impl<T> PacketSender<T> {
+    pub(super) fn channel() -> (Self, PacketReceiver<T>) {
+        let (sender, receiver) = mpsc::channel(UDP_ASSOCIATION_QUEUE + 1);
+        (Self { sender, gap: false }, PacketReceiver(receiver))
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    pub(super) fn deliver(&mut self, packet: T) {
+        let Ok(permit) = self.sender.try_reserve() else {
+            // Either closed, or the loss marker already occupies the final slot.
+            return;
+        };
+        if self.sender.capacity() == 0 {
+            if !self.gap {
+                permit.send(None);
+                self.gap = true;
+            }
+        } else {
+            permit.send(Some(packet));
+            self.gap = false;
+        }
+    }
+}
+
+impl<T> PacketReceiver<T> {
+    pub(super) async fn recv(&mut self) -> io::Result<T> {
+        match self.0.recv().await {
+            Some(Some(packet)) => Ok(packet),
+            Some(None) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "tuic: UDP receive queue overflow",
+            )),
+            None => Err(closed_error()),
+        }
+    }
+}
+
 /// A connected QUIC client and the endpoint that drives it.
 pub struct Dialed {
     pub endpoint: Endpoint,
@@ -64,7 +116,8 @@ pub(crate) struct Conn<K> {
     _endpoint: Endpoint,
     pub(crate) connection: Connection,
     runtime: tokio::runtime::Handle,
-    inputs: Mutex<HashMap<K, mpsc::UnboundedSender<Vec<u8>>>>,
+    // A closing association keeps its ID reserved until its delayed release.
+    inputs: Mutex<HashMap<K, Option<PacketSender<Bytes>>>>,
 }
 
 /// Keep the slot locked through reservation and any synchronous rollback, never through I/O.
@@ -160,16 +213,31 @@ pub(crate) fn closed_error() -> io::Error {
 
 /// An association ID: `u16` in v5, `u32` in v4.
 pub(crate) trait AssocId: Copy + Eq + Hash + Send + Sync + 'static {
+    const CAPACITY: u64;
+    fn next(self) -> Self;
     fn dissociate(self) -> Vec<u8>;
 }
 
 impl AssocId for u16 {
+    // The v5 client excludes 0xffff.
+    const CAPACITY: u64 = u16::MAX as u64;
+
+    fn next(self) -> Self {
+        (self + 1) % u16::MAX
+    }
+
     fn dissociate(self) -> Vec<u8> {
         v5::dissociate(self)
     }
 }
 
 impl AssocId for u32 {
+    const CAPACITY: u64 = u32::MAX as u64 + 1;
+
+    fn next(self) -> Self {
+        self.wrapping_add(1)
+    }
+
     fn dissociate(self) -> Vec<u8> {
         v4::dissociate(self)
     }
@@ -274,16 +342,22 @@ impl<K: AssocId> Session<K> {
         }
     }
 
-    fn release(self: &Arc<Self>, conn: Arc<Conn<K>>) {
+    fn release(self: &Arc<Self>, conn: Arc<Conn<K>>, association: Option<K>) {
         let session = self.clone();
         let runtime = conn.runtime.clone();
         runtime.spawn(async move {
             tokio::time::sleep(RELEASE_DELAY).await;
             let mut slot = session.conn.lock().await;
-            if slot
+            if !slot
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &conn))
-                && session.open_streams.fetch_sub(1, Ordering::SeqCst) == 1
+            {
+                return;
+            }
+            if let Some(id) = association {
+                lock(&conn.inputs).remove(&id);
+            }
+            if session.open_streams.fetch_sub(1, Ordering::SeqCst) == 1
                 && session.closed.load(Ordering::SeqCst)
             {
                 session.force_close(&mut slot, CLIENT_CLOSED);
@@ -319,7 +393,7 @@ impl<K: AssocId> Session<K> {
             match conn.connection.read_datagram().await {
                 Ok(message) => {
                     if let Some(id) = destination(&message) {
-                        conn.deliver(id, message.to_vec());
+                        conn.deliver(id, message);
                     }
                 }
                 Err(error) => {
@@ -351,7 +425,7 @@ impl<K: AssocId> Session<K> {
                 loop {
                     match decode(&buffer) {
                         Frame::Packet(id, bytes) => {
-                            conn.deliver(id, bytes);
+                            conn.deliver(id, bytes.into());
                             break;
                         }
                         Frame::Invalid => break,
@@ -377,22 +451,27 @@ impl<K: AssocId> Session<K> {
 }
 
 impl<K: AssocId> Conn<K> {
-    /// Adds an association's input under an unused ID drawn from `random`.
-    fn register(&self, random: impl Fn() -> K) -> (K, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    /// Start at one random ID and probe distinct IDs. With N occupied slots, at most N+1
+    /// probes are needed; a full ID space fails immediately without allocating a queue.
+    fn register(&self, mut id: K) -> Option<(K, PacketReceiver<Bytes>)> {
         let mut inputs = lock(&self.inputs);
-        loop {
-            let id = random();
-            if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(id) {
-                entry.insert(sender);
-                return (id, receiver);
-            }
+        if inputs.len() as u64 >= K::CAPACITY {
+            return None;
         }
+        for _ in 0..=inputs.len() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(id) {
+                let (sender, receiver) = PacketSender::channel();
+                entry.insert(Some(sender));
+                return Some((id, receiver));
+            }
+            id = id.next();
+        }
+        None
     }
 
-    fn deliver(&self, id: K, bytes: Vec<u8>) {
-        if let Some(sender) = lock(&self.inputs).get(&id) {
-            let _ = sender.send(bytes);
+    pub(super) fn deliver(&self, id: K, bytes: Bytes) {
+        if let Some(Some(sender)) = lock(&self.inputs).get_mut(&id) {
+            sender.deliver(bytes);
         }
     }
 }
@@ -459,12 +538,12 @@ pub(super) struct UdpAssociation<K: AssocId, D = ()> {
 }
 
 pub(super) struct Input<D> {
-    receiver: mpsc::UnboundedReceiver<Vec<u8>>,
+    receiver: PacketReceiver<Bytes>,
     buffer: Vec<u8>,
     pub(super) defragger: D,
 }
 
-impl<D> Input<D> {
+impl<D: Default> Input<D> {
     /// The reference pipe is a byte stream; partial packets span deliveries.
     pub(super) async fn read<P, E>(
         &mut self,
@@ -475,14 +554,24 @@ impl<D> Input<D> {
         E: Copy + std::error::Error + Send + Sync + 'static,
     {
         loop {
+            if self.receiver.0.is_closed() {
+                return Err(closed_error());
+            }
             match decode(&self.buffer) {
                 Ok((packet, used)) => {
                     self.buffer.drain(..used);
                     return Ok(packet);
                 }
                 Err(error) if incomplete(error) => {
-                    let chunk = self.receiver.recv().await.ok_or_else(closed_error)?;
-                    self.buffer.extend_from_slice(&chunk);
+                    match self.receiver.recv().await {
+                        Ok(chunk) => self.buffer.extend_from_slice(&chunk),
+                        Err(error) => {
+                            // A missing delivery breaks both the byte stream and any v5 fragment bags.
+                            self.buffer.clear();
+                            self.defragger = D::default();
+                            return Err(error);
+                        }
+                    }
                 }
                 Err(error) => {
                     // The command head was consumed before the type check failed.
@@ -495,16 +584,15 @@ impl<D> Input<D> {
 }
 
 impl<K: AssocId, D> UdpAssociation<K, D> {
-    pub(super) fn new(
-        client: &Arc<Handle<K>>,
-        slot: Connected<'_, K>,
-        random: impl Fn() -> K,
-    ) -> Self
+    pub(super) fn new(client: &Arc<Handle<K>>, slot: Connected<'_, K>, first: K) -> io::Result<Self>
     where
         D: Default,
     {
-        let (id, receiver) = slot.register(random);
-        Self {
+        let Some((id, receiver)) = slot.register(first) else {
+            client.0.open_streams.fetch_sub(1, Ordering::SeqCst);
+            return Err(io::Error::other(TooManyOpenStreams));
+        };
+        Ok(Self {
             client: client.clone(),
             conn: Arc::clone(&slot),
             id,
@@ -514,7 +602,7 @@ impl<K: AssocId, D> UdpAssociation<K, D> {
                 defragger: D::default(),
             }),
             closed: AtomicBool::new(false),
-        }
+        })
     }
 
     pub(super) fn connection(&self) -> io::Result<&Connection> {
@@ -532,16 +620,19 @@ impl<K: AssocId, D> UdpAssociation<K, D> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return None;
         }
-        lock(&self.conn.inputs).remove(&self.id);
+        if let Some(sender) = lock(&self.conn.inputs).get_mut(&self.id) {
+            *sender = None;
+        }
         Some(Dissociate {
             session: self.client.0.clone(),
             conn: self.conn.clone(),
+            id: self.id,
         })
     }
 
     pub(super) async fn close(&self) {
         if let Some(command) = self.begin_close() {
-            command.send(self.id).await;
+            command.send().await;
         }
     }
 }
@@ -549,7 +640,11 @@ impl<K: AssocId, D> UdpAssociation<K, D> {
 impl<K: AssocId, D> Drop for UdpAssociation<K, D> {
     fn drop(&mut self) {
         if let Some(command) = self.begin_close() {
-            self.conn.runtime.spawn(command.send(self.id));
+            // Unlike an explicit close, a detached write has no caller left to cancel it.
+            // A peer withholding stream credit must not pin the ID and client indefinitely.
+            self.conn.runtime.spawn(async move {
+                let _ = tokio::time::timeout(RELEASE_DELAY, command.send()).await;
+            });
         }
     }
 }
@@ -558,11 +653,12 @@ impl<K: AssocId, D> Drop for UdpAssociation<K, D> {
 struct Dissociate<K: AssocId> {
     session: Arc<Session<K>>,
     conn: Arc<Conn<K>>,
+    id: K,
 }
 
 impl<K: AssocId> Dissociate<K> {
-    async fn send(self, id: K) {
-        if let Err(failure) = send_uni(&self.conn.connection, &id.dissociate()).await {
+    async fn send(self) {
+        if let Err(failure) = send_uni(&self.conn.connection, &self.id.dissociate()).await {
             self.session.settle(&self.conn, failure).await;
         }
     }
@@ -570,7 +666,7 @@ impl<K: AssocId> Dissociate<K> {
 
 impl<K: AssocId> Drop for Dissociate<K> {
     fn drop(&mut self) {
-        self.session.release(self.conn.clone());
+        self.session.release(self.conn.clone(), Some(self.id));
     }
 }
 
@@ -603,7 +699,7 @@ impl QuicStream {
             remote: conn.connection.remote_address(),
             closed: false,
             _client: Some(client.clone()),
-            release: Some(Box::new(move || session.release(release))),
+            release: Some(Box::new(move || session.release(release, None))),
         }
     }
 

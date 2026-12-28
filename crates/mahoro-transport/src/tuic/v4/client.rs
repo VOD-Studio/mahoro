@@ -117,7 +117,7 @@ impl Client {
     {
         let conn = self.connection(dial).await?;
         Ok(Association {
-            state: UdpAssociation::new(&self.handle, conn, rand::random::<u32>),
+            state: UdpAssociation::new(&self.handle, conn, rand::random())?,
             options: self.options.clone(),
         })
     }
@@ -335,6 +335,7 @@ impl Association {
     }
 
     /// Returns the next packet's payload and source address.
+    /// `WouldBlock` marks packet loss after the association's receive queue filled.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, Address)> {
         let packet = self
             .state
