@@ -757,6 +757,79 @@ mod tests {
         );
     }
 
+    async fn cancel_first_write() -> (EarlySession, Open) {
+        let (opens, mut requested) = mpsc::channel(1);
+        let client = MultiplexClient { opens };
+        let target = ConnectTarget::Socket("127.0.0.1:8080".parse().unwrap());
+        let mut stream = client.connect_early(&target).unwrap();
+        let open = tokio::select! {
+            biased;
+            result = stream.write(b"ab") => panic!("write preceded the reply: {result:?}"),
+            open = requested.recv() => open.unwrap(),
+        };
+        assert_eq!(
+            &open.request[encode_request(1, &target).unwrap().len()..],
+            b"ab"
+        );
+        (stream, open)
+    }
+
+    fn accept(open: Open) -> DuplexStream {
+        let (stream, peer) = async_io::duplex(32);
+        let session = MultiplexSession {
+            bound_address: ConnectTarget::Socket((Ipv4Addr::UNSPECIFIED, 0).into()),
+            stream,
+        };
+        assert!(open.result.send(Ok(session)).is_ok());
+        peer
+    }
+
+    #[tokio::test]
+    async fn canceled_first_write_cannot_credit_a_different_buffer() {
+        for retry in [b"a".as_slice(), b"cd", b"", b"abc"] {
+            let (mut stream, open) = cancel_first_write().await;
+            let _peer = accept(open);
+            assert_eq!(
+                stream.write(retry).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                stream.flush().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                stream.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_or_flush_settles_a_canceled_first_write_exactly_once() {
+        for flush in [false, true] {
+            let (mut stream, open) = cancel_first_write().await;
+            let mut peer = if flush {
+                tokio::select! {
+                    biased;
+                    result = stream.flush() => panic!("flush preceded the reply: {result:?}"),
+                    _ = ready(()) => {}
+                }
+                let peer = accept(open);
+                stream.flush().await.unwrap();
+                peer
+            } else {
+                let peer = accept(open);
+                assert_eq!(stream.write(b"ab").await.unwrap(), 2);
+                peer
+            };
+            stream.write_all(b"next").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            peer.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"next");
+        }
+    }
+
     #[tokio::test]
     async fn opening_message_uses_the_pinned_piggyback_limit_and_data_order() {
         let (frames, mut wire) = mpsc::channel(4);
