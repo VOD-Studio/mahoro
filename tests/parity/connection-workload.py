@@ -36,6 +36,7 @@ def daemon_sockets(pid, mixed, target, ctl):
     root = Path("/proc", str(pid))
     inodes = {link[8:-1] for link in descriptors(root) if link.startswith("socket:[")}
     sockets = Counter()
+    controller_inode = None
     for table in ("tcp", "tcp6", "udp", "udp6"):
         with (root / "net" / table).open() as stream:
             next(stream)
@@ -48,6 +49,8 @@ def daemon_sockets(pid, mixed, target, ctl):
                     key = "udp", local  # DIRECT can use an unconnected dual-stack socket
                 elif fields[3] == "0A":
                     key = "listen", local
+                    if local == ctl:
+                        controller_inode = fields[9]
                 elif local == ctl:
                     continue
                 elif fields[3] == "01" and local == mixed:
@@ -57,7 +60,7 @@ def daemon_sockets(pid, mixed, target, ctl):
                 else:
                     key = "unexpected-tcp", local
                 sockets[key] += 1
-    return sockets
+    return sockets, controller_inode
 
 
 @dataclass
@@ -82,6 +85,7 @@ class Workload:
         self.path = path
         self.mixed, self.target, ctl = free_ports(3)
         self.ctl = None if headless else ctl
+        self.controller_inode = None
         self.http = False
         self.flows = {}
         self.exchanges = 0
@@ -106,7 +110,7 @@ class Workload:
             config["port"] = self.extra
         self.path.write_text(json.dumps(config))
 
-    def verify_sockets(self, process, *, wait=False):
+    def verify_sockets(self, process, *, wait=False, retired_controller=None):
         expected = Counter([("listen", self.mixed), ("udp", self.mixed)])
         if self.ctl:
             expected["listen", self.ctl] += 1
@@ -122,21 +126,24 @@ class Workload:
         while True:
             if process.poll() is not None:
                 raise RuntimeError(f"daemon exited with code {process.returncode}")
-            actual = daemon_sockets(process.pid, self.mixed, self.target, self.ctl)
-            if actual == expected:
+            actual, inode = daemon_sockets(process.pid, self.mixed, self.target, self.ctl)
+            if actual == expected and (retired_controller is None or inode != retired_controller):
+                self.controller_inode = inode
                 return {"tcp": sum(n for (k, _), n in actual.items() if k == "tcp-in"),
                         "udp": sum(n for (k, _), n in actual.items() if k == "udp") - 1}
             if not wait or time.monotonic() >= deadline:
                 raise AssertionError(f"PID socket mismatch: missing {(expected - actual).most_common(4)}, "
-                                     f"extra {(actual - expected).most_common(4)}")
+                                     f"extra {(actual - expected).most_common(4)}, "
+                                     f"controller inode {inode}, retired {retired_controller}")
             time.sleep(0.02)
 
     def reload(self, process):
         self.configure()
         process.send_signal(signal.SIGHUP)
-        # Toggle a listener, not just a value in the config on disk. This also
-        # acknowledges completion without enabling any Controller in headless.
-        self.verify_sockets(process, wait=True)
+        # The HTTP port can change while forwarding is still suspended. SIGHUP
+        # replaces the controller *after* forwarding resumes, even at the same
+        # address. Headless runs continue to check the listener toggle alone.
+        self.verify_sockets(process, wait=True, retired_controller=self.controller_inode)
 
     def exchange(self, flow):
         payload = self.exchanges.to_bytes(UPLOAD, "big")
