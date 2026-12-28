@@ -1754,6 +1754,8 @@ pub struct CompiledRuleTable {
     index: Option<Arc<RuleIndex>>,
     fallback: Vec<usize>,
     disabled_count: AtomicUsize,
+    /// Keep the disable flags stable until all detached batches have been charged.
+    drain: parking_lot::Mutex<()>,
     /// Slot i represents one miss for every enabled rule in 0..=i.
     pending: Box<[PrefixMiss]>,
     pending_end: AtomicUsize,
@@ -1806,6 +1808,7 @@ impl CompiledRuleTable {
                 index: Some(index.clone()),
                 fallback: old.fallback.clone(),
                 disabled_count,
+                drain: parking_lot::Mutex::new(()),
                 pending,
                 pending_end,
                 stripes,
@@ -1820,6 +1823,7 @@ impl CompiledRuleTable {
             index: index.map(Arc::new),
             fallback,
             disabled_count,
+            drain: parking_lot::Mutex::new(()),
             pending,
             pending_end,
             stripes,
@@ -1841,7 +1845,7 @@ impl CompiledRuleTable {
         &self.fallback
     }
 
-    /// Returns `true` if no rules are currently disabled in this table.
+    /// Returns `true` if at least one rule is currently disabled in this table.
     #[must_use]
     pub fn has_disabled_rules(&self) -> bool {
         self.disabled_count.load(Ordering::Relaxed) != 0
@@ -1883,9 +1887,11 @@ impl CompiledRuleTable {
         if slot.at.load(Ordering::Relaxed) < now {
             slot.at.fetch_max(now, Ordering::Relaxed);
         }
-        if slot.count.fetch_add(count, Ordering::Release) == 0 {
-            // Publish whenever this slot transitions 0 -> non-zero so any concurrent
-            // or subsequent drain is guaranteed to observe the accumulated batch.
+        if slot.count.fetch_add(count, Ordering::Release) == 0
+            || self.pending_end.load(Ordering::Acquire) < end
+        {
+            // The first writer may still be between incrementing and publishing.
+            // Every completed batch must be discoverable by the next drain.
             self.pending_end.fetch_max(end, Ordering::Release);
         }
     }
@@ -1895,28 +1901,17 @@ impl CompiledRuleTable {
     /// cache line to avoid cross-core atomic contention. Flushed by [`Self::flush_pending_misses`].
     pub fn record_first_outcome(&self, win_idx: usize, now: u64) {
         let stripe = &self.stripes[current_counter_stripe()];
-        let evicted = {
-            let mut slot = stripe.slot.lock();
-            if slot.win_idx == win_idx {
-                slot.count += 1;
-                if slot.at < now {
-                    slot.at = now;
-                }
-                return;
-            }
-            let prev = if slot.count > 0 {
-                Some((slot.win_idx, slot.count, slot.at))
-            } else {
-                None
-            };
-            slot.win_idx = win_idx;
-            slot.count = 1;
-            slot.at = now;
-            prev
-        };
-        if let Some((old_idx, old_count, old_at)) = evicted {
-            self.flush_outcome_batch(old_idx, old_count, old_at);
+        let mut slot = stripe.slot.lock();
+        if slot.win_idx == win_idx {
+            slot.count += 1;
+            slot.at = slot.at.max(now);
+            return;
         }
+        // Publish before unlocking: a drain must see either the old stripe or its batch.
+        self.flush_outcome_batch(slot.win_idx, slot.count, slot.at);
+        slot.win_idx = win_idx;
+        slot.count = 1;
+        slot.at = now;
     }
 
     fn flush_outcome_batch(&self, win_idx: usize, count: u64, at: u64) {
@@ -1931,22 +1926,14 @@ impl CompiledRuleTable {
 
     /// Materializes all pending O(1) prefix misses and striped hits into each `RuleWrapper`.
     pub fn flush_pending_misses(&self) {
+        let _drain = self.drain.lock();
+        self.drain_pending_misses();
+    }
+
+    fn drain_pending_misses(&self) {
         for stripe in &self.stripes {
-            let batch = {
-                let mut slot = stripe.slot.lock();
-                if slot.count == 0 {
-                    None
-                } else {
-                    let batch = (slot.win_idx, slot.count, slot.at);
-                    slot.win_idx = usize::MAX;
-                    slot.count = 0;
-                    slot.at = 0;
-                    Some(batch)
-                }
-            };
-            if let Some((idx, count, at)) = batch {
-                self.flush_outcome_batch(idx, count, at);
-            }
+            let batch = std::mem::take(&mut *stripe.slot.lock());
+            self.flush_outcome_batch(batch.win_idx, batch.count, batch.at);
         }
 
         let end = self.pending_end.swap(0, Ordering::Acquire);
@@ -1970,7 +1957,8 @@ impl CompiledRuleTable {
     /// Flushes pending misses before mutating rule disable flags so disabled rules
     /// never lose prior misses or receive subsequent ones.
     pub fn set_rules_disabled(&self, updates: &StdHashMap<usize, bool>) {
-        self.flush_pending_misses();
+        let _drain = self.drain.lock();
+        self.drain_pending_misses();
         for (&idx, &disabled) in updates {
             if let Some(rule) = self.rules.get(idx) {
                 let was = rule.swap_disabled(disabled);
@@ -2321,6 +2309,48 @@ mod tests {
             .map(|rule| (rule.miss_count(), rule.miss_at()))
             .collect();
         assert_eq!(stats, [(4, 4), (2, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn a_second_prefix_writer_publishes_even_if_the_first_writer_is_paused() {
+        let table = build_table(&["DOMAIN,a,DIRECT", "MATCH,DIRECT"]);
+        // First writer paused after incrementing its slot, before publishing pending_end.
+        table.pending[0]
+            .count
+            .fetch_add(1, super::Ordering::Release);
+        table.record_prefix_misses(1, 2);
+        table.set_rules_disabled(&HashMap::from([(0, true)]));
+        table.pending_end.fetch_max(1, super::Ordering::Release);
+        table.flush_pending_misses();
+        assert_eq!(table.rules()[0].miss_count(), 2);
+        assert_eq!(table.rules()[0].miss_at(), 2);
+    }
+
+    #[test]
+    fn concurrent_drain_and_disable_preserve_previously_recorded_misses() {
+        let table = build_table(&["DOMAIN,a,DIRECT"; 1024]);
+        let barrier = std::sync::Barrier::new(2);
+        let disabled = HashMap::from([(0, true)]);
+        let enabled = HashMap::from([(0, false)]);
+        for at in 1..=64 {
+            assert!(!table.has_disabled_rules());
+            table.record_first_outcome(1, at);
+            table.record_prefix_misses(table.rules().len(), at);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    table.flush_pending_misses();
+                });
+                barrier.wait();
+                table.set_rules_disabled(&disabled);
+            });
+            assert!(table.has_disabled_rules());
+            table.record_prefix_misses(1, at);
+            table.set_rules_disabled(&enabled);
+        }
+        assert_eq!(table.rules()[0].miss_count(), 128);
+        assert_eq!(table.rules()[1].hit_count(), 64);
+        assert_eq!(table.rules()[1].miss_count(), 64);
     }
 
     #[test]
