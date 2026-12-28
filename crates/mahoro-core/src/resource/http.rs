@@ -552,21 +552,36 @@ pub(crate) async fn fetch_cached_mitm_asset(
     }
 
     let settings = HttpSettings::from(raw);
-    let cached_on_disk = std::fs::read(cache_path).ok();
-    let etag = if settings.use_etag && cached_on_disk.is_some() {
-        cache
-            .and_then(|c| c.get_etag_with_hash(source_url).ok().flatten())
-            .map(|entry| entry.etag)
-            .filter(|e| !e.is_empty())
-    } else {
-        None
+    // The body readers stop at their limit. Probe one extra byte to distinguish an
+    // exact fit from a truncated module, including after gzip decompression.
+    let read_limit = max_bytes.saturating_add(1);
+    let read_cache = || {
+        let file = std::fs::File::open(cache_path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(read_limit).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > max_bytes {
+            return None;
+        }
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        Some((bytes, hash))
     };
+    let entry = cache
+        .filter(|_| settings.use_etag)
+        .and_then(|c| c.get_etag_with_hash(source_url).ok().flatten())
+        .filter(|entry| !entry.etag.is_empty());
+    let cached = entry.as_ref().and_then(|_| read_cache());
+    let etag = entry.as_ref().and_then(|entry| {
+        cached
+            .as_ref()
+            .filter(|(_, hash)| *hash == entry.hash)
+            .map(|_| entry.etag.as_str())
+    });
 
     let request = HttpRequest {
         url,
         proxy: String::new(),
         headers: HeaderMap::new(),
-        limit: Some(max_bytes),
+        limit: Some(read_limit),
         kind: RequestKind::Resource,
     };
 
@@ -576,7 +591,7 @@ pub(crate) async fn fetch_cached_mitm_asset(
             Some(tunnel),
             &settings.agent,
             &settings.tls_certificates,
-            etag.as_deref(),
+            etag,
             &|_| {},
         ),
     )
@@ -585,10 +600,10 @@ pub(crate) async fn fetch_cached_mitm_asset(
 
     match fetched {
         Ok(Ok(Fetch::Unchanged)) => {
-            let bytes = cached_on_disk.ok_or_else(|| {
+            let (bytes, hash) = cached.ok_or_else(|| {
                 format!("fetch {source_url:?}: 304 Not Modified without local cache")
             })?;
-            let actual = sha256_hex(&bytes);
+            let actual = hex::encode(hash);
             verify_sha256(source_url, &actual, expected_sha256)?;
             Ok((bytes, actual))
         }
@@ -596,15 +611,19 @@ pub(crate) async fn fetch_cached_mitm_asset(
             bytes,
             etag: new_etag,
         })) => {
-            let actual = sha256_hex(&bytes);
+            if bytes.len() as u64 > max_bytes {
+                return Err(format!(
+                    "fetch {source_url:?}: asset exceeds {max_bytes} bytes"
+                ));
+            }
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
+            let actual = hex::encode(hash);
             // Verify integrity pin BEFORE touching the cache file on disk.
             verify_sha256(source_url, &actual, expected_sha256)?;
             atomic_write_file(cache_path, &bytes)?;
             if let Some(c) = cache
                 && !new_etag.is_empty()
             {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&Sha256::digest(&bytes));
                 let now = u64::try_from(Timestamp::now().as_seconds()).unwrap_or(0);
                 let _ = c.set_etag_with_hash(
                     source_url,
@@ -619,8 +638,13 @@ pub(crate) async fn fetch_cached_mitm_asset(
         }
         Ok(Err(err)) | Err(err) => {
             // Fall back to existing cached copy ONLY if present and passes sha256 pin.
-            if let Some(bytes) = cached_on_disk {
-                let actual = sha256_hex(&bytes);
+            let fallback = if entry.is_some() {
+                cached
+            } else {
+                read_cache()
+            };
+            if let Some((bytes, hash)) = fallback {
+                let actual = hex::encode(hash);
                 if verify_sha256(source_url, &actual, expected_sha256).is_ok() {
                     return Ok((bytes, actual));
                 }
@@ -628,11 +652,6 @@ pub(crate) async fn fetch_cached_mitm_asset(
             Err(format!("fetch {source_url:?}: {err}"))
         }
     }
-}
-
-#[cfg(feature = "mitm-script")]
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(feature = "mitm-script")]
@@ -1135,5 +1154,62 @@ struct HttpConnection {
 impl Drop for HttpConnection {
     fn drop(&mut self) {
         self.driver.abort();
+    }
+}
+
+#[cfg(all(test, feature = "mitm-script"))]
+mod asset_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn asset_limit_applies_to_downloads_revalidation_and_offline_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset.js");
+        let cache = Arc::new(crate::cache::CacheStore::open(dir.path().join("cache.db")).unwrap());
+        let raw = RawConfig {
+            etag_support: true,
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset.js", listener.local_addr().unwrap());
+        let get =
+            |limit| fetch_cached_mitm_asset(&url, &tunnel, &raw, Some(&cache), &path, None, limit);
+        let serve = tokio::spawn(async move {
+            for (status, body, conditional) in [
+                ("200 OK", "good", false),
+                ("304 Not Modified", "", true),
+                ("500 Error", "", false),
+                ("200 OK", "large", true),
+                ("200 OK", "next", false),
+                ("500 Error", "", true),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut input = BufReader::new(&mut socket).lines();
+                let mut matched = false;
+                while let Some(line) = input.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    matched |= line.eq_ignore_ascii_case("If-None-Match: \"v1\"");
+                }
+                assert_eq!(matched, conditional);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        assert_eq!(get(4).await.unwrap().0, b"good");
+        assert_eq!(get(4).await.unwrap().0, b"good");
+        assert!(get(3).await.is_err());
+        assert!(get(4).await.unwrap_err().contains("exceeds"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"good");
+        std::fs::write(&path, b"edit").unwrap();
+        assert_eq!(get(4).await.unwrap().0, b"next");
+        assert_eq!(get(4).await.unwrap().0, b"next");
+        serve.await.unwrap();
     }
 }
