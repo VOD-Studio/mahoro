@@ -785,19 +785,28 @@ impl WriteBack {
             .admit_forwarding(InboundType::TProxy)
             .ok_or(io::ErrorKind::Interrupted)?;
         crate::listener::spawn(permit, async move {
-            let mut buf = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
             loop {
+                // Every distinct origin needs a live socket across reloads,
+                // but a parked reader must not pin a full datagram window.
+                let receive = async {
+                    reader.readable().await?;
+                    let mut buf = PooledBuffer::new_unzeroed(UDP_RECEIVE_BUFFER_SIZE);
+                    let size = reader.try_recv(&mut buf)?;
+                    Ok::<_, io::Error>((buf, size))
+                };
                 let received = tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
-                    received = reader.recv(&mut buf) => received,
+                    received = receive => received,
                 };
-                let size = match received {
-                    Ok(size) => size,
+                let (buf, size) = match received {
+                    Ok(packet) => packet,
                     Err(error)
                         if matches!(
                             error.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::Interrupted
                         ) =>
                     {
                         continue;

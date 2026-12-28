@@ -338,6 +338,19 @@ unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
   python3 -B tests/parity/udp-stalled-reader.py --build "$CAND"
 ```
 
+The Linux TPROXY check needs `ip`, `nft`, glibc and a C compiler. It uses
+one UDP association and 256 origin ports, including empty packets. Each
+established endpoint must survive listener replacement without retaining
+its own receive buffer. The final sample requires all reply sockets to close.
+
+```sh
+unshare -Urn python3 -B tests/parity/tproxy-reply-retention.py \
+  --build "$CAND" --jsonl target/tproxy-retention.jsonl --expiry
+```
+
+Omit `--expiry` for controller-initiated drain. For an hour of paced traffic
+before expiry, add `--passes 30 --interval 0.46875`.
+
 For retained state under changing inputs, use the same isolated namespace:
 
 ```sh
