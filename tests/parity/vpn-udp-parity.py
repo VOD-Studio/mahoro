@@ -171,7 +171,7 @@ def run_tailnet(args, scope, builds):
             }
             run_app(args, scope, label, binary, "tailnet", config, endpoints, args.limit, {
                 "SSL_CERT_FILE": env["SSL_CERT_FILE"], "TS_RS_EXTRA_CA_PEM": env["SSL_CERT_FILE"],
-                "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true"},
+                "TS_NO_LOGS_NO_SUPPORT": "true"},
                 seed_tcp=int(node["tcp"].rsplit(":", 1)[1]))
 
 

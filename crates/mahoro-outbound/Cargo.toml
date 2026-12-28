@@ -14,12 +14,12 @@ workspace = true
 [features]
 default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn", "proto-naive"]
 low-memory = ["mahoro-common/low-memory"]
-embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json", "tailscale?/network-monitor"]
+embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-openvpn = ["dep:mahoro-tun", "dep:mahoro-openvpn", "dep:tracing"]
-proto-tailscale = ["dep:flate2", "dep:geiserx_ts_control", "dep:geiserx_ts_netstack_smoltcp_core", "dep:hyper-rustls", "dep:rustls", "dep:tailscale", "tailscale/identity-federation", "dep:url", "tokio/fs"]
+proto-tailscale = ["dep:flate2", "dep:ts_control", "dep:hyper-rustls", "dep:rustls", "dep:tailscale", "dep:url", "tokio/fs"]
 proto-zerotier = ["dep:async-trait", "dep:getifs", "dep:hex", "dep:mahoro-tun", "dep:mahoro-zerotier", "dep:mahoro-zerotier-transport"]
 proto-mieru = []
 proto-sudoku = ["mahoro-transport/proto-sudoku"]
@@ -80,12 +80,10 @@ mahoro-zerotier-transport = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android"))'.dependencies]
 flate2 = { version = "1", optional = true }
-# Keep the patched manifest selected even when Cargo resolves a fresh lockfile.
-geiserx_ts_control = { version = "=0.68.0", optional = true }
-geiserx_ts_netstack_smoltcp_core = { version = "=0.68.0", optional = true }
+ts_control = { version = "=0.8.1", optional = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
-tailscale = { package = "geiserx_tailscale", version = "=0.68.0", default-features = false, optional = true }
+tailscale = { version = "=0.8.1", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["hostname"] }

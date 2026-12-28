@@ -527,7 +527,6 @@ def clean_env():
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "TS_RS_EXTRA_CA_PEM"):
         env.pop(key, None)
     env["TS_NO_LOGS_NO_SUPPORT"] = "true"
-    env["TS_RS_EXPERIMENT"] = "this_is_unstable_software"
     return env
 
 

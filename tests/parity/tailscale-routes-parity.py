@@ -180,7 +180,6 @@ def start_network(work, fixture, name, dns_spec, node_routes, suggest_exit_nodes
         base_env = os.environ | {
             "SSL_CERT_FILE": str(ca),
             "TS_RS_EXTRA_CA_PEM": str(ca),
-            "TS_RS_EXPERIMENT": "this_is_unstable_software",
             "TS_NO_LOGS_NO_SUPPORT": "true",
         }
 

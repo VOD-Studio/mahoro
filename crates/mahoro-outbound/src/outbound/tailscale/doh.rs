@@ -459,24 +459,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn control_urls_keep_headscale_parameters_without_double_decoding() {
+    fn frames(messages: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for message in messages {
+            wire.extend_from_slice(&(message.len() as u32).to_le_bytes());
+            wire.extend_from_slice(message);
+        }
+        wire
+    }
+
+    #[tokio::test]
+    async fn control_urls_keep_headscale_parameters_without_double_decoding() {
+        use futures_util::StreamExt;
         let frame = br#"{
             "DNSConfig": {
                 "Resolvers":[{"Addr":"https://dns.google/dns-query"},{"Addr":"http://100.66.77.1/global"}],
                 "Routes":{
                     "Profile.TEST.":[{"Addr":"https://dns.nextdns.io/abc123?a=1\u0026b=2\u0026c=3"}],
                     "PEER.test":[{"Addr":"http://[fd7a:115c:a1e0:84::1]/dns-query"}],
-                    "blocked.test":null
+                    "blocked.test":null,
+                    "literal.test":[{"Addr":"https://dns.nextdns.io/abc123?q=\\u0026"}]
                 }
-            },
-            "Unrelated":"\\u0026"
+            }
         }"#;
-        let mut decoder = ts_control::NetmapFrameDecoder::default();
-        let normalized = decoder.decompress(frame).unwrap();
-        let normalized = std::str::from_utf8(&normalized).unwrap();
-        assert!(normalized.contains(r#""Unrelated":"\\u0026""#));
-        let config = decoder.state_update(frame).unwrap().dns_config.unwrap();
+        let wire = frames(&[frame]);
+        let mut stream = std::pin::pin!(ts_control::client::map_stream(wire.as_slice()));
+        let config = stream.next().await.unwrap().dns_config.unwrap();
+        assert_eq!(
+            config.doh_routes["literal.test"],
+            [r"https://dns.nextdns.io/abc123?q=\u0026"]
+        );
         assert_eq!(
             config.doh_resolvers,
             ["https://dns.google/dns-query", "http://100.66.77.1/global"]
@@ -491,6 +503,69 @@ mod tests {
         );
         assert!(config.routes["blocked.test"].is_empty());
         assert!(!config.doh_routes.contains_key("blocked.test"));
+    }
+
+    #[tokio::test]
+    async fn map_updates_distinguish_dns_changes_from_keepalives_and_peer_deltas() {
+        use futures_util::StreamExt;
+
+        let wire = frames(&[
+            br#"{
+                "Node":{"MachineAuthorized":true,"CapMap":{"magicdns-aaaa":null}},
+                "Peers":[{
+                    "ID":7,"Name":"Exit.Test.","Addresses":["100.66.77.1/32"],
+                    "Hostinfo":{"Env":"k8s","Services":[{"Proto":"peerapi4","Port":8080},{"Proto":"peerapi-dns-proxy","Port":1}]},
+                    "CapMap":{"dns-subdomain-resolve":null}
+                },{
+                    "ID":8,"Addresses":["100.66.77.2/32"],
+                    "Hostinfo":{"Services":[{"Proto":"peerapi4","Port":8080}]}
+                }],
+                "DNSConfig":{
+                    "Proxied":true,"Resolvers":null,
+                    "Routes":{"Private.Test.":[{"Addr":"100.66.77.2","UseWithExitNode":true}],
+                        "Empty.Test.":null,"DoT.Test.":[{"Addr":"tls://private.test"}],
+                        "Proxy.Test.":[{"Addr":"https://dns.google/dns-query","UseWithExitNode":true}]},
+                    "ExtraRecords":[{"Name":"App.Test.","Value":"100.66.77.3"}]
+                }
+            }"#,
+            br#"{"KeepAlive":true,"DNSConfig":{}}"#,
+            br#"{"PeersRemoved":[7],"DNSConfig":null}"#,
+            br#"{"DNSConfig":{}}"#,
+        ]);
+        let mut stream = std::pin::pin!(ts_control::client::map_stream(wire.as_slice()));
+        let update = stream.next().await.unwrap();
+        let me = update.node.unwrap();
+        assert!(me.machine_authorized && me.node_capabilities.contains_key("magicdns-aaaa"));
+        let ts_control::PeerUpdate::Full(peers) = update.peer_update.unwrap() else {
+            panic!("首帧应包含完整节点列表");
+        };
+        let peer = &peers[0];
+        assert!(peer.matches_name("EXIT.TEST.") && peer.resolves_subdomains());
+        assert_eq!(
+            peer.peerapi_doh_url().as_deref(),
+            Some("http://100.66.77.1:8080/dns-query")
+        );
+        assert_eq!(peer.accepted_routes, peer.addresses);
+        assert_eq!(peer.addresses.len(), 1);
+        assert!(peers[1].peerapi_doh_url().is_none());
+        let config = update.dns_config.unwrap();
+        assert!(config.magic_dns);
+        assert_eq!(config.extra_records[0].name, "app.test");
+        assert!(config.local_domains.contains("empty.test"));
+        assert!(config.routes["dot.test"].is_empty() && !config.local_domains.contains("dot.test"));
+        let resolver = config.routes["private.test"][0];
+        assert!(resolver.use_with_exit_node);
+        assert_eq!(resolver.udp_addr(), "100.66.77.2:53".parse().unwrap());
+        assert_eq!(
+            config.doh_exit_node_routes["proxy.test"],
+            ["https://dns.google/dns-query"]
+        );
+        assert!(stream.next().await.unwrap().dns_config.is_none());
+        assert!(stream.next().await.unwrap().dns_config.is_none());
+        assert_eq!(
+            stream.next().await.unwrap().dns_config,
+            Some(tailscale::DnsConfig::default())
+        );
     }
 
     #[test]

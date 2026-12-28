@@ -124,7 +124,7 @@ def run(args):
         node = TAIL["read_text_from"](seed, 45)
         assert (node["ipv4"], node["ipv6"]) == (V4, V6)
         settings = {"SSL_CERT_FILE": env["SSL_CERT_FILE"], "TS_RS_EXTRA_CA_PEM": env["SSL_CERT_FILE"],
-                    "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true"}
+                    "TS_NO_LOGS_NO_SUPPORT": "true"}
         for label in ("original", "native"):
             if binary := getattr(args, label):
                 exercise(label, binary.resolve(), scope / label, node, url, keyfile.read_text().strip(),

@@ -909,7 +909,7 @@ def run_in_namespace(args):
         ca = work / "private-control-ca-bundle.pem"
         ca.write_bytes(b"".join(Path(context[3]["SSL_CERT_FILE"]).read_bytes() for context in contexts))
         env = {"SSL_CERT_FILE": str(ca), "TS_RS_EXTRA_CA_PEM": str(ca),
-               "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true",
+               "TS_NO_LOGS_NO_SUPPORT": "true",
                }
         for label in ["original", "native"]:
             binary = getattr(args, label)

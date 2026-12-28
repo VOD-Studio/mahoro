@@ -22,12 +22,8 @@ fn status(state: &DeviceState, control: &Url, has_key: bool) -> io::Result<Tails
     match state {
         DeviceState::Running => Ok(TailscaleLogin::Running),
         DeviceState::NeedsMachineAuth => Ok(TailscaleLogin::NeedsApproval),
-        DeviceState::Failed(error) => Err(registration_error(error.clone())),
-        DeviceState::Expired => Err(registration_error(tailscale::RegistrationError::KeyExpired)),
-        // 控制端可能重新下发节点映射。当前登录应报错，但不销毁仍在重试的设备。
-        DeviceState::NodeRemoved => Err(registration_error(
-            tailscale::RegistrationError::NodeRemoved,
-        )),
+        DeviceState::Failed(kind) => Err(registration_error(*kind)),
+        DeviceState::Expired => Err(registration_error(io::ErrorKind::PermissionDenied)),
         _ if has_key => Ok(TailscaleLogin::KeyConfigured),
         DeviceState::NeedsLogin(url) => authorize(control, url),
         _ => Ok(TailscaleLogin::Pending),
@@ -74,7 +70,6 @@ pub(super) fn watch(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
-    use tailscale::RegistrationError;
     use tokio::sync::watch;
 
     use super::*;
@@ -174,9 +169,7 @@ mod tests {
         );
         for state in [
             DeviceState::Expired,
-            DeviceState::NodeRemoved,
-            DeviceState::Failed(RegistrationError::AuthRejected("secret".into())),
-            DeviceState::Failed(RegistrationError::NeedsLogin(url)),
+            DeviceState::Failed(io::ErrorKind::PermissionDenied),
         ] {
             let err = status(&state, &control(), true).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);

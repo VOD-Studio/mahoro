@@ -61,7 +61,7 @@ def exercise(args, device, stack, work, base, ns):
                                            split={private["SPLIT_DOMAIN"]: ["100.66.77.1"],
                                                   "v6split.mahoro.test": [private["V6_PEER"]]})
     env = [*ns, "env", f"HOME={base}", f"TMPDIR={base}", f"SSL_CERT_FILE={base}/ca.pem",
-           f"TS_RS_EXTRA_CA_PEM={base}/ca.pem", "TS_RS_EXPERIMENT=this_is_unstable_software",
+           f"TS_RS_EXTRA_CA_PEM={base}/ca.pem",
            "TS_NO_LOGS_NO_SUPPORT=true", "MAHORO_TAIL_SPLIT_DNS=1", "MAHORO_TAIL_IPV6=1"]
     cli = [*env, headscale, "--config", document("headscale.json", json.dumps(config))]
 
