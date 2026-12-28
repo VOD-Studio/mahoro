@@ -163,6 +163,28 @@ async fn serve_protocol(
     }
 }
 
+/// Let accepted bytes drain on carrier EOF. A stalled destination must not
+/// retain the stream and its runtime after the carrier has gone away. Dropping
+/// the parent future at any point also drops the set, aborting its children.
+pub(crate) async fn finish_streams(
+    mut streams: JoinSet<()>,
+    result: io::Result<()>,
+) -> io::Result<()> {
+    let drain = async {
+        while let Some(joined) = streams.join_next().await {
+            joined.map_err(io::Error::other)?;
+        }
+        Ok(())
+    };
+    match timeout(Duration::from_secs(1), drain).await {
+        Ok(drained) => result.and(drained),
+        Err(_) => result.and(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "mux stream drain timed out",
+        ))),
+    }
+}
+
 async fn serve_yamux(
     io: &mut dyn MuxStream,
     handle: &mut (dyn FnMut(Box<dyn MuxStream>) -> BoxFuture + Send),
@@ -178,7 +200,10 @@ async fn serve_yamux(
     let result = loop {
         let accepted = tokio::select! {
             biased;
-            _ = streams.join_next(), if !streams.is_empty() => continue,
+            Some(joined) = streams.join_next(), if !streams.is_empty() => {
+                joined.map_err(io::Error::other)?;
+                continue;
+            }
             stream = poll_fn(|cx| connection.poll_next_inbound(cx)) => stream,
         };
         match accepted {
@@ -190,19 +215,20 @@ async fn serve_yamux(
             None => break Ok(()),
         }
     };
-    streams.detach_all();
-    result
+    drop(connection);
+    finish_streams(streams, result).await
 }
 
 async fn serve_h2mux(
     io: &mut dyn MuxStream,
     handle: &mut (dyn FnMut(Http2Stream) -> BoxFuture + Send),
 ) -> io::Result<()> {
+    const MAX_STREAMS: u32 = 250;
     let idle = Duration::from_secs(30);
     let mut connection: server::Connection<_, Bytes> = timeout(
         idle,
         server::Builder::new()
-            .max_concurrent_streams(250)
+            .max_concurrent_streams(MAX_STREAMS)
             .max_frame_size(32 * 1024)
             .initial_window_size(1024 * 1024)
             .initial_connection_window_size(1024 * 1024)
@@ -213,8 +239,12 @@ async fn serve_h2mux(
     let mut streams = JoinSet::new();
     let result = loop {
         let accepted = tokio::select! {
+            biased;
+            Some(joined) = streams.join_next(), if !streams.is_empty() => {
+                joined.map_err(io::Error::other)?;
+                continue;
+            }
             request = connection.accept() => request,
-            _ = streams.join_next(), if !streams.is_empty() => continue,
             () = sleep(idle), if streams.is_empty() => {
                 connection.graceful_shutdown();
                 let _ = timeout(
@@ -229,12 +259,67 @@ async fn serve_h2mux(
             Some(Err(error)) => break Err(io::Error::other(error)),
             None => break Ok(()),
         };
-        if let Ok(send) = reply.send_response(Response::new(()), false) {
+        // A peer can reset the HTTP/2 stream while its handler is still
+        // dialing upstream. Limit handlers as well as wire streams.
+        if streams.len() >= MAX_STREAMS as usize {
+            reply.send_reset(h2::Reason::REFUSED_STREAM);
+        } else if let Ok(send) = reply.send_response(Response::new(()), false) {
             streams.spawn(handle(Http2Stream::from_bodies(send, request.into_body())));
         }
     };
-    streams.detach_all();
-    result
+    drop(connection);
+    finish_streams(streams, result).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn broken_yamux_and_h2mux_carriers_release_blocked_handlers() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::mpsc;
+
+    for protocol in [YAMUX_ID, H2MUX_ID] {
+        let (mut client, carrier) = tokio::io::duplex(8192);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve(carrier, false, move |stream, _| {
+            let tx = tx.clone();
+            async move {
+                tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop((stream, tx));
+            }
+        }));
+        client.write_all(&[0, protocol]).await.unwrap();
+        if protocol == YAMUX_ID {
+            client
+                .write_all(&[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1])
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(1), rx.recv()).await.unwrap(),
+                Some(())
+            );
+            drop(client);
+        } else {
+            let (mut send, driver) = h2::client::handshake(client).await.unwrap();
+            let driver = tokio::spawn(driver);
+            let request = http::Request::get("https://localhost/").body(()).unwrap();
+            let (_reply, _body) = send.send_request(request, false).unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(1), rx.recv()).await.unwrap(),
+                Some(())
+            );
+            driver.abort();
+            assert!(driver.await.unwrap_err().is_cancelled());
+        }
+        let result = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            timeout(Duration::from_millis(1), rx.recv()).await.unwrap(),
+            None
+        );
+    }
 }
 
 pub enum StreamRequest {

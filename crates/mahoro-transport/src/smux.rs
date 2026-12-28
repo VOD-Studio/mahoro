@@ -49,6 +49,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::PollSender;
 
@@ -62,6 +63,8 @@ const RECEIVE_BUFFER: usize = 4194304;
 const DEFAULT_STREAM_BUFFER: u32 = 65536;
 const INITIAL_PEER_WINDOW: u32 = 262144;
 const FRAME_QUEUE_SIZE: usize = 128;
+// OPEN frames consume no receive credit, even if the handler stalls forever.
+const MAX_SERVER_STREAMS: usize = 1024;
 const MAX_KEEP_ALIVE_INTERVAL: Duration = Duration::from_nanos(i64::MAX as u64);
 
 /// The wire version used by both ends of a session.
@@ -433,13 +436,25 @@ async fn serve_with_options_inner(
     let (outgoing, frames) = mpsc::channel(FRAME_QUEUE_SIZE);
     let (updates, update_frames) = update_channel(options.version);
     let peers = Peers::default();
-    drive_session(io, frames, update_frames, &peers, options, |id| {
+    let mut children = JoinSet::new();
+    let result = drive_session(io, frames, update_frames, &peers, options, |id| {
+        while let Some(result) = children.try_join_next() {
+            result.map_err(io::Error::other)?;
+        }
+        if children.len() >= MAX_SERVER_STREAMS {
+            if !peers.lock().unwrap().contains_key(&id) {
+                outgoing.try_send(Outgoing::Fin(id)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::WouldBlock, "smux refusal queue full")
+                })?;
+            }
+            return Ok(());
+        }
         if let Some(stream) = open_stream(&peers, &outgoing, updates.as_ref(), id, options) {
             let finished = stream.local_finished.clone();
             let peers = peers.clone();
             let outgoing = outgoing.clone();
             let task = handle(stream);
-            tokio::spawn(async move {
+            children.spawn(async move {
                 task.await;
                 if !finished.swap(true, Relaxed) {
                     let _ = outgoing.send(Outgoing::Fin(id)).await;
@@ -447,8 +462,10 @@ async fn serve_with_options_inner(
                 peers.lock().unwrap().remove(&id);
             });
         }
+        Ok(())
     })
-    .await
+    .await;
+    crate::sing_mux::finish_streams(children, result).await
 }
 
 fn update_channel(
@@ -468,7 +485,7 @@ async fn drive_session(
     updates: Option<mpsc::Receiver<WindowUpdate>>,
     peers: &Peers,
     options: SessionOptions,
-    handle_open: impl FnMut(u32),
+    handle_open: impl FnMut(u32) -> io::Result<()>,
 ) -> io::Result<()> {
     let (read, write) = tokio::io::split(io);
     let keep_alive = options.keep_alive;
@@ -521,7 +538,7 @@ async fn read_frames(
     peers: &Peers,
     buffer_space: &Arc<ReceiveBuffer>,
     activity: Option<&ReceiveActivity>,
-    mut handle_open: impl FnMut(u32),
+    mut handle_open: impl FnMut(u32) -> io::Result<()>,
 ) -> io::Result<()> {
     loop {
         // With an explicit limit the pinned receiver reads a whole frame as
@@ -544,7 +561,7 @@ async fn read_frames(
             ));
         }
         match command {
-            OPEN if length == 0 => handle_open(id),
+            OPEN if length == 0 => handle_open(id)?,
             FIN if length == 0 => {
                 if let Some(peer) = peers.lock().unwrap().get_mut(&id) {
                     peer.finish();

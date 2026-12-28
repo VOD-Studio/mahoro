@@ -15,7 +15,7 @@ use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::smux::{self, KcptunOptions, SessionOptions};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Live, route};
@@ -118,18 +118,15 @@ async fn serve_carrier(
     config: Arc<NamedProxyConfig>,
     live: Live,
 ) {
-    let (_stop_children, stopping) = watch::channel(());
     let _ = smux::serve_with_options(stream, options, move |child| {
-        let mut stopping = stopping.clone();
         let connection = connection.clone();
         let service = service.clone();
         let config = config.clone();
         let tunnel = live().tunnel;
         async move {
-            tokio::select! {
-                _ = stopping.changed() => {},
-                _ = service.handle_tcp(child, connection, route(&config), tunnel, "") => {},
-            }
+            let _ = service
+                .handle_tcp(child, connection, route(&config), tunnel, "")
+                .await;
         }
     })
     .await;

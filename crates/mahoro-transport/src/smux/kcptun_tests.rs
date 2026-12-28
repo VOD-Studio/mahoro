@@ -854,6 +854,98 @@ async fn native_default_session_stays_open_without_keepalives() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn aborted_carrier_releases_stream_readers_and_blocked_upstreams() {
+    for _ in 0..64 {
+        let (carrier, mut remote) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(smux::serve(carrier, move |mut stream| {
+            let tx = tx.clone();
+            async move {
+                tx.send(()).unwrap();
+                let _ = stream.read_u8().await;
+                std::future::pending::<()>().await;
+                drop(tx);
+            }
+        }));
+        remote.write_all(&[1, 0, 0, 0, 3, 0, 0, 0]).await.unwrap();
+        assert_eq!(timeout(TEST_TIMEOUT, rx.recv()).await.unwrap(), Some(()));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            timeout(Duration::from_millis(1), rx.recv()).await.unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn carrier_eof_allows_accepted_data_to_drain_before_returning() {
+    let (carrier, mut remote) = tokio::io::duplex(64);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(smux::serve(carrier, move |mut stream| {
+        let tx = tx.clone();
+        async move {
+            sleep(Duration::from_millis(5)).await;
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            tx.send(bytes).unwrap();
+        }
+    }));
+    remote
+        .write_all(&[1, 0, 0, 0, 3, 0, 0, 0, 1, 2, 1, 0, 3, 0, 0, 0, 42])
+        .await
+        .unwrap();
+    drop(remote);
+    assert_eq!(
+        server.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(rx.try_recv().unwrap(), [42]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_flood_refuses_only_excess_streams_and_recovers_capacity() {
+    let (carrier, mut remote) = tokio::io::duplex(8192);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = tokio::spawn(smux::serve(carrier, move |mut stream| {
+        let tx = tx.clone();
+        async move {
+            tx.send(()).unwrap();
+            let _ = stream.read_u8().await;
+        }
+    }));
+    let frame = |command, id: u32| {
+        let [a, b, c, d] = id.to_le_bytes();
+        [1, command, 0, 0, a, b, c, d]
+    };
+    timeout(TEST_TIMEOUT, async {
+        let overflow = smux::MAX_SERVER_STREAMS as u32 + 1;
+        for id in 1..overflow {
+            remote.write_all(&frame(0, id)).await.unwrap();
+            assert_eq!(rx.recv().await, Some(()));
+        }
+        remote.write_all(&frame(0, 1)).await.unwrap();
+        remote.write_all(&frame(0, overflow)).await.unwrap();
+        let mut header = [0; 8];
+        remote.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, frame(1, overflow));
+        remote.write_all(&frame(1, 1)).await.unwrap();
+        remote.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, frame(1, 1));
+        remote.write_all(&frame(0, overflow + 1)).await.unwrap();
+        assert_eq!(rx.recv().await, Some(()));
+        drop(remote);
+        assert_eq!(
+            server.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(rx.recv().await, None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn server_times_out_at_30_seconds_without_a_received_header() {
     let (carrier, mut remote) = tokio::io::duplex(64);
     let mut server = tokio::spawn(smux::serve_with_options(

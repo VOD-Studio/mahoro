@@ -71,7 +71,7 @@ impl ClientSession {
             // sing-mux opens all application streams from the client.
             tokio::select! {
                 () = driver_closed.cancelled() => active_peers.lock().unwrap().clear(),
-                _ = drive_session(&mut io, frames, update_frames, &active_peers, options, |_| {}) => (),
+                _ = drive_session(&mut io, frames, update_frames, &active_peers, options, |_| Ok(())) => (),
             }
         });
         Arc::new(Self {
