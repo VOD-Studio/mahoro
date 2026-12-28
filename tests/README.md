@@ -302,6 +302,32 @@ and readiness waits; use the individual phases for latency comparisons.
 Peak counters are process lifetime high-water marks. Compare RSS without
 instrumentation and use a separate `--allocations` run for the glibc counters.
 
+For a **real 24-hour** test, use a frozen release, a new output directory,
+and one private network namespace per run. Keep the machine awake.
+
+```sh
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/benchmark-endurance.py --build "$CAND" \
+  --minutes 1440 --flows 64 --output target/bench/day-reload
+```
+
+The same process keeps half TCP and half UDP flows live, verifying one exchange
+per flow per second. Each two-minute window also half-closes a short TCP flow
+and checks a separate UDP mapping before and after its real idle deadline,
+reusing the client port in the next window. Every fifth window replaces a
+listener via SIGHUP. Run a control with `--reload-every 0` and a separate
+`--allocations` run for live heap, not latency. A two-minute smoke with
+`--reload-every 1` checks lifecycle and accounting, not long-term stability.
+
+`windows.jsonl` records full windows. `status.json` includes the last heartbeat
+(roughly every 30 seconds), completed window count and, on completion, first
+and last quarter medians, byte totals and the final drain. Check heartbeat
+freshness: a killed runner can leave `running` on disk. Only `complete` means
+the full duration and drain passed without missed ticks or detected suspension;
+`gapped` is not a pass. A failure stops the run; do not splice restarts together.
+Latency includes the local echo endpoints and scheduler. The offered rate is
+fixed, not a throughput benchmark.
+
 For retained state under changing inputs, use the same isolated namespace:
 
 ```sh
