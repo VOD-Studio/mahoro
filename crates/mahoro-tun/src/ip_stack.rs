@@ -164,6 +164,9 @@ impl SmoltcpStack {
     }
 
     async fn bind_udp(&self) -> io::Result<SmoltcpDatagram> {
+        if self.v4.is_none() && self.v6.is_none() {
+            return Err(no_address());
+        }
         let v4 = match &self.v4 {
             Some(Network { net, .. }) => {
                 Some(net.udp_bind((Ipv4Addr::UNSPECIFIED, 0).into()).await?)
@@ -344,6 +347,13 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn udp_bind_requires_a_configured_address_family() {
+        let (stack, _input, _output) = IpStack::open(&[], 1400, None).unwrap();
+        let error = stack.bind_udp().await.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+    }
 
     #[tokio::test]
     async fn dropping_stack_before_first_poll_closes_both_drivers() {
