@@ -65,7 +65,7 @@ tokio-rustls-jls = { version = "=0.1.0", default-features = false, features = ["
 webpki-roots = "1"
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 x509-parser = "0.18"
-yasna = { version = "0.6", features = ["time"] }
+yasna = { version = "0.7", features = ["time"] }
 zeroize = "1"
 
 [dev-dependencies]
