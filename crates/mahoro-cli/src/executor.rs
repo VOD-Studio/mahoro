@@ -755,8 +755,6 @@ impl Executor {
                 .tunnel
                 .resolver()
                 .inherit_address_mappings(self.live.borrow().running.tunnel.resolver());
-            self.cache
-                .set_fakeip_ranges(live.running.tunnel.resolver().persistent_fakeip_ranges());
         }
         self.cache
             .set_store_selected(live.running.raw.profile.store_selected);
@@ -803,6 +801,9 @@ impl Executor {
         }
         if rebuild {
             live.running.tunnel.start_watchdog(&raw.memory_watchdog);
+            // Retire the old resolver's persistent handles only at publication.
+            self.cache
+                .set_fakeip_ranges(live.running.tunnel.resolver().persistent_fakeip_ranges());
         }
         self.live.send_replace(Arc::new(live));
         pending.start(tasks, self.service.clone(), &self.udp_sessions);

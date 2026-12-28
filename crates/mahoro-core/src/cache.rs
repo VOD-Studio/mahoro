@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mahoro_dns::fakeip::FakeIpLeaseStore;
@@ -131,7 +131,14 @@ pub struct CacheStore {
     active_fakeip_ranges: RwLock<ActiveFakeIpRanges>,
 }
 
-type ActiveFakeIpRanges = Option<[Option<Range<IpAddr>>; 2]>;
+#[derive(Default)]
+struct ActiveFakeIpRanges {
+    // Standalone tunnels can use the cache without a range-publishing executor.
+    ranges: Option<[Option<Range<IpAddr>>; 2]>,
+    // A weak reference identifies a pool without keeping its cache alive.
+    owners: [Weak<PersistentFakeIp>; 2],
+    prepared: [Option<Weak<PersistentFakeIp>>; 2],
+}
 
 impl fmt::Debug for CacheStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -251,7 +258,7 @@ impl CacheStore {
             db,
             path,
             store_selected,
-            active_fakeip_ranges: RwLock::new(None),
+            active_fakeip_ranges: RwLock::default(),
         })
     }
 
@@ -363,18 +370,38 @@ impl CacheStore {
     }
 
     pub(crate) fn persistent_fakeip(self: &Arc<Self>, ipv6: bool) -> Arc<dyn FakeIpLeaseStore> {
-        Arc::new(PersistentFakeIp {
+        let pool = Arc::new(PersistentFakeIp {
             cache: self.clone(),
             ipv6,
-        })
+        });
+        // Reload builds one candidate per family before publication. A failed
+        // build must not retire the running resolver or claim its leases.
+        self.active_fakeip_ranges
+            .write()
+            .expect("FakeIP ranges lock")
+            .prepared[usize::from(ipv6)] = Some(Arc::downgrade(&pool));
+        pool
     }
 
-    /// Prevents DNS tasks from a retired configuration from modifying the active pool.
+    /// Publishes the prepared pools after a successful, serialized tunnel build.
+    /// Retired DNS tasks must stay retired even when a later pool reuses their range.
     pub fn set_fakeip_ranges(&self, ranges: [Option<Range<IpAddr>>; 2]) {
-        *self
+        let mut active = self
             .active_fakeip_ranges
             .write()
-            .expect("FakeIP ranges lock") = Some(ranges);
+            .expect("FakeIP ranges lock");
+        for (family, range) in ranges.iter().enumerate() {
+            if let Some(owner) = active.prepared[family].take() {
+                active.owners[family] = owner;
+            } else if active
+                .ranges
+                .as_ref()
+                .is_some_and(|old| &old[family] != range)
+            {
+                active.owners[family] = Weak::new();
+            }
+        }
+        active.ranges = Some(ranges);
     }
 
     // -------------------------------------------------------------------------
@@ -897,17 +924,19 @@ impl PersistentFakeIp {
         &self,
         range: &Range<IpAddr>,
     ) -> io::Result<RwLockReadGuard<'_, ActiveFakeIpRanges>> {
-        let ranges = self
+        let active = self
             .cache
             .active_fakeip_ranges
             .read()
             .expect("FakeIP ranges lock");
-        if let Some(ranges) = ranges.as_ref()
-            && ranges[usize::from(self.ipv6)].as_ref() != Some(range)
+        let family = usize::from(self.ipv6);
+        if let Some(ranges) = &active.ranges
+            && (ranges[family].as_ref() != Some(range)
+                || !std::ptr::eq(active.owners[family].as_ptr(), self))
         {
-            return Err(io::Error::other("FakeIP range changed during query"));
+            return Err(io::Error::other("FakeIP pool changed during query"));
         }
-        Ok(ranges)
+        Ok(active)
     }
 }
 
@@ -1291,21 +1320,60 @@ mod tests {
         let store = Arc::new(CacheStore::open(&path).unwrap());
         let old = "198.18.0.4".parse::<IpAddr>().unwrap().."198.18.0.7".parse().unwrap();
         let current = "198.19.0.4".parse::<IpAddr>().unwrap().."198.19.0.7".parse().unwrap();
-        let pool = store.persistent_fakeip(false);
+        let retired = store.persistent_fakeip(false);
         store.set_fakeip_ranges([Some(old.clone()), None]);
-        assert_eq!(pool.allocate("old.test", old.clone()).unwrap(), old.start);
+        let pool = store.persistent_fakeip(false);
+        // Preparing a replacement is not publication.
+        assert_eq!(
+            retired.allocate("old.test", old.clone()).unwrap(),
+            old.start
+        );
         store.set_fakeip_ranges([Some(current.clone()), None]);
         assert_eq!(
             pool.allocate("new.test", current.clone()).unwrap(),
             current.start
         );
-        assert!(pool.allocate("late.test", old.clone()).is_err());
+        assert!(retired.allocate("late.test", old.clone()).is_err());
+        assert!(retired.flush(old.clone()).is_err());
         assert!(pool.flush(old).is_err());
         assert_eq!(
             pool.lookup_ip(current.start, current).unwrap().as_deref(),
             Some("new.test")
         );
+        drop(retired);
         drop(pool);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retired_fakeip_handle_stays_retired_when_its_range_returns() {
+        let path = unique_temp_db("fakeip-range-reuse");
+        let store = Arc::new(CacheStore::open(&path).unwrap());
+        let a = "198.18.0.4".parse::<IpAddr>().unwrap().."198.18.0.7".parse().unwrap();
+        let b = "198.19.0.4".parse::<IpAddr>().unwrap().."198.19.0.7".parse().unwrap();
+        let v6 = "fc00::4".parse::<IpAddr>().unwrap().."fc00::7".parse().unwrap();
+        {
+            let retired = store.persistent_fakeip(false);
+            let unchanged = store.persistent_fakeip(true);
+            store.set_fakeip_ranges([Some(a.clone()), Some(v6.clone())]);
+            let middle = store.persistent_fakeip(false);
+            store.set_fakeip_ranges([Some(b.clone()), Some(v6.clone())]);
+            assert_eq!(middle.allocate("middle.test", b.clone()).unwrap(), b.start);
+
+            let current = store.persistent_fakeip(false);
+            store.set_fakeip_ranges([Some(a.clone()), Some(v6.clone())]);
+            let ip = current.allocate("current.test", a.clone()).unwrap();
+            // Even an old request that did no work before the reloads is stale.
+            assert!(retired.lookup_ip(ip, a.clone()).is_err());
+            assert!(retired.allocate("late.test", a.clone()).is_err());
+            assert!(retired.flush(a.clone()).is_err());
+            assert_eq!(
+                current.lookup_ip(ip, a).unwrap().as_deref(),
+                Some("current.test")
+            );
+            assert_eq!(unchanged.allocate("v6.test", v6.clone()).unwrap(), v6.start);
+        }
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
