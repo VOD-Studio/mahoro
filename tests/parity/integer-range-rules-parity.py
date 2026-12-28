@@ -26,9 +26,13 @@ def check_configuration(binary, home, env):
     cases = [
         ("DSCP,46/0-2,DIRECT", ""),
         ("DSCP,*,DIRECT", ""),
-        ("DSCP,256,DIRECT", ""),
+        ("DSCP,63,DIRECT", ""),
+        ("DSCP,256,DIRECT", "parse DSCP rule fail: invalid range: 256"),
         ("DSCP,///,DIRECT", ""),
         ("DST-PORT,[443-80],DIRECT", ""),
+        ("DST-PORT,65535,DIRECT", ""),
+        ("DST-PORT,65536,DIRECT", "payloadRule error, invalid range: 65536"),
+        ("DST-PORT,80-65536,DIRECT", "payloadRule error, invalid range: 80-65536"),
         ("DST-PORT,/80/,DIRECT", ""),
         ("DST-PORT," + "/" * 27 + "80,DIRECT", ""),
         ("DST-PORT,*,DIRECT", "payloadRule error"),
@@ -42,7 +46,9 @@ def check_configuration(binary, home, env):
     ]
     if sys.platform.startswith("linux"):
         cases += [
-            ("UID,4294968296,DIRECT", ""),
+            ("UID,4294967295,DIRECT", ""),
+            ("UID,4294967296,DIRECT", "payloadRule error, invalid range: 4294967296"),
+            ("UID,4294968296,DIRECT", "payloadRule error, invalid range: 4294968296"),
             ("UID,*,DIRECT", "payloadRule error"),
             ("UID,3-2-1,DIRECT", "payloadRule error, invalid range: 3-2-1"),
         ]
@@ -72,21 +78,28 @@ def check_routing(binary, destination, env):
     variants = [
         ("DSCP,46/2-0,DIRECT", "DSCP"),
         ("DSCP,*,DIRECT", "DSCP"),
-        ("DSCP,256/63,DIRECT", "DSCP"),
+        ("DSCP,0/63,DIRECT", "DSCP"),
         ("DSCP,///,DIRECT", "DSCP"),
-        (f"DST-PORT,/[{destination + 65537}-{destination}]//,DIRECT", "DstPort"),
+        (f"DST-PORT,/[65535-{destination}]//,DIRECT", "DstPort"),
         ("SRC-PORT,/[65535-1]/,DIRECT", "SrcPort"),
         (f"IN-PORT,/[{mixed + 1}-{mixed}]/,DIRECT", "InPort"),
         ("DSCP,1-2/63,REJECT", "Match"),
     ]
+    # None of these may silently narrow to a value that matches this connection.
+    invalid = ["DSCP,256/63,DIRECT", f"DST-PORT,/[{destination + 65537}-{destination}]//,DIRECT"]
     if sys.platform.startswith("linux") and os.getuid():
-        variants.append((f"UID,/{os.getuid() + (1 << 32)}/,DIRECT", "Uid"))
+        variants.append((f"UID,/{os.getuid()}/,DIRECT", "Uid"))
+        invalid.append(f"UID,/{os.getuid() + (1 << 32)}/,DIRECT")
 
     config = {
         "mixed-port": mixed, "mode": "rule", "log-level": "info",
         "find-process-mode": "strict", "rules": ["MATCH,DIRECT"],
     }
     with daemon(binary, json.dumps(config), ctl, mixed, env=env):
+        for line in invalid:
+            config["rules"] = [line, "MATCH,REJECT"]
+            response = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
+            assert response[0] == 400 and "invalid range:" in response[2]["message"], (binary, line, response)
         for line, rule in variants:
             final = "MATCH,DIRECT" if rule == "Match" else "MATCH,REJECT"
             config["rules"] = [line, final]
@@ -108,7 +121,7 @@ def check_routing(binary, destination, env):
                         assert entry["metadata"]["uid"] == os.getuid(), entry
             except (OSError, AssertionError) as err:
                 raise AssertionError(f"{binary}: routing check failed for {line}") from err
-    return len(variants)
+    return len(variants), len(invalid)
 
 
 def main():
@@ -128,8 +141,8 @@ def main():
                 home = Path(home)
                 env = {}
                 parsed = check_configuration(binary, home, env)
-                routed = check_routing(binary, destination, env)
-                print(f"{binary}: {parsed} range configuration and {routed} live TCP routing checks passed",
+                routed, rejected = check_routing(binary, destination, env)
+                print(f"{binary}: {parsed} configuration, {rejected} rejected reload and {routed} live TCP routing checks passed",
                       flush=True)
 
 
