@@ -4667,6 +4667,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
+ "tempfile",
  "url",
  "x25519-dalek 3.0.0",
  "zeroize",

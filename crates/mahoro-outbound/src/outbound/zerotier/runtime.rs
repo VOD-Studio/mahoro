@@ -385,12 +385,9 @@ impl Worker {
                     }
                 }
             } else {
-                if let Err(error) = state.node.rotate_identity() {
-                    self.log(
-                        LogLevel::Warning,
-                        format_args!("unable to rotate collided identity: {error}"),
-                    );
-                }
+                state.node.rotate_identity().map_err(|error| {
+                    io::Error::other(format!("unable to rotate collided identity: {error}"))
+                })?;
                 self.log(
                     LogLevel::Warning,
                     format_args!(

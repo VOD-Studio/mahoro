@@ -14,7 +14,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -135,6 +135,7 @@ impl CachedPeer {
 pub struct Store {
     directory: Option<PathBuf>,
     memory: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    loaded_address: Option<u64>,
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -178,19 +179,16 @@ impl Store {
             return Ok(());
         };
         let path = root.join(name);
-        private_dir(path.parent().unwrap())?;
-        let mut options = fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        private_dir(parent)?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(data)?;
+        // Learned peers are disposable hints, not part of identity durability.
+        if matches!(name, SECRET | PUBLIC) {
+            staged.as_file().sync_all()?;
         }
-        options
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)?
-            .write_all(data)
+        staged.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
     fn remove(&mut self, name: &str) -> io::Result<()> {
         if let Some(root) = &self.directory {
@@ -204,45 +202,103 @@ impl Store {
         }
         Ok(())
     }
-    pub fn identity(&mut self) -> Result<Identity> {
-        if let Some(data) = self.get(SECRET).filter(|v| !v.is_empty()) {
-            let id = Identity::parse(
-                std::str::from_utf8(&data).map_err(|_| "invalid ZeroTier identity")?,
-            )?;
-            id.validate()?;
-            let public = id.public_string();
-            if self
-                .get(PUBLIC)
-                .is_some_and(|v| !v.is_empty() && v.as_slice() != public.as_bytes())
-            {
-                let _ = self.put(PUBLIC, public.as_bytes());
-            }
-            return Ok(id);
+    // Independent instances can overlap during a reload. Lock a stable name,
+    // not a file that will be renamed during publication.
+    fn identity_lock(&self) -> Result<Option<fs::File>> {
+        let Some(root) = &self.directory else {
+            return Ok(None);
+        };
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("identity.lock"))
+            .map_err(|e| format!("open identity lock: {e}"))?;
+        lock.try_lock().map_err(|e| format!("lock identity: {e}"))?;
+        Ok(Some(lock))
+    }
+
+    fn identity_file(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(root) = &self.directory else {
+            return Ok(self.memory.get(name).cloned());
+        };
+        let path = root.join(name);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("stat {name}: {e}")),
+            Ok(meta) if !meta.is_file() => return Err(format!("{name} is not a regular file")),
+            Ok(_) => {}
         }
-        let id = Identity::generate()?;
-        let _ = self.put(SECRET, id.secret_string()?.as_bytes());
-        let _ = self.put(PUBLIC, id.public_string().as_bytes());
+        let mut data = Zeroizing::new(Vec::new());
+        fs::File::open(path)
+            .and_then(|file| file.take(1025).read_to_end(&mut data))
+            .map_err(|e| format!("read {name}: {e}"))?;
+        if data.len() > 1024 {
+            return Err(format!("{name} exceeds 1024 bytes"));
+        }
+        Ok(Some(data))
+    }
+
+    fn stored_identity(&self) -> Result<Option<Identity>> {
+        let Some(data) = self.identity_file(SECRET)? else {
+            return Ok(None);
+        };
+        let id =
+            Identity::parse(std::str::from_utf8(&data).map_err(|_| "invalid ZeroTier identity")?)?;
+        if !id.has_private() {
+            return Err("ZeroTier identity has no private key".into());
+        }
+        Ok(Some(id))
+    }
+
+    pub fn identity(&mut self) -> Result<Identity> {
+        let _lock = self.identity_lock()?;
+        let id = if let Some(id) = self.stored_identity()? {
+            id.validate()?;
+            id
+        } else {
+            let id = Identity::generate()?;
+            self.put(SECRET, id.secret_string()?.as_bytes())
+                .map_err(|e| format!("save {SECRET}: {e}"))?;
+            id
+        };
+        // The public file can always be regenerated after an interrupted write.
+        let public = id.public_string();
+        if self
+            .identity_file(PUBLIC)?
+            .as_ref()
+            .is_none_or(|v| v.as_slice() != public.as_bytes())
+        {
+            self.put(PUBLIC, public.as_bytes())
+                .map_err(|e| format!("save {PUBLIC}: {e}"))?;
+        }
+        self.loaded_address = Some(id.address);
         Ok(id)
     }
+
     pub fn rotate_identity(&mut self) -> Result<()> {
-        let Some(data) = self.get(SECRET).filter(|v| !v.is_empty()) else {
+        let _lock = self.identity_lock()?;
+        let Some(current) = self.stored_identity()? else {
             return Ok(());
         };
-        let mut errors = Vec::new();
-        if let Err(e) = self.put(BACKUP, &data) {
-            errors.push(format!("save collided identity: {e}"));
+        if self
+            .loaded_address
+            .is_some_and(|address| address != current.address)
+        {
+            return Err("ZeroTier identity changed before rotation".into());
         }
-        for (name, kind) in [(SECRET, "secret"), (PUBLIC, "public")] {
-            if let Err(e) = self.remove(name) {
-                errors.push(format!("remove collided {kind} identity: {e}"));
-            }
+        // Never unlink the only copy after a failed backup.
+        if let Some(root) = &self.directory {
+            fs::rename(root.join(SECRET), root.join(BACKUP))
+                .map_err(|e| format!("save collided identity: {e}"))?;
+        } else if let Some(secret) = self.memory.remove(SECRET) {
+            self.memory.insert(BACKUP.into(), secret);
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("\n"))
-        }
+        self.loaded_address = None;
+        self.remove(PUBLIC)
+            .map_err(|e| format!("remove collided public identity: {e}"))
     }
+
     pub fn world(&self, moon: Option<u64>) -> Option<World> {
         let data = self.get(&world_name(moon))?;
         let (world, consumed) = World::parse(&data).ok()?;
@@ -322,6 +378,41 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_read_errors_are_not_first_run_and_failed_rotation_is_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut store = Store::file(path.to_owned()).unwrap();
+        fs::write(path.join(SECRET), b"").unwrap();
+        assert!(store.identity().is_err());
+        assert_eq!(fs::read(path.join(SECRET)).unwrap(), b"");
+        fs::remove_file(path.join(SECRET)).unwrap();
+        fs::create_dir(path.join(SECRET)).unwrap();
+        assert!(store.identity().is_err());
+        fs::remove_dir(path.join(SECRET)).unwrap();
+
+        fs::create_dir(path.join(PUBLIC)).unwrap();
+        assert!(store.identity().is_err());
+        let secret = fs::read(path.join(SECRET)).unwrap();
+        fs::remove_dir(path.join(PUBLIC)).unwrap();
+        let id = store.identity().unwrap();
+        assert_eq!(id.secret_string().unwrap().as_bytes(), secret);
+        let lease = store.identity_lock().unwrap();
+        let mut other = Store::file(path.to_owned()).unwrap();
+        assert!(other.rotate_identity().is_err());
+        drop(lease);
+        fs::create_dir(path.join(BACKUP)).unwrap();
+        assert!(store.rotate_identity().is_err());
+        assert_eq!(fs::read(path.join(SECRET)).unwrap(), secret);
+        assert_eq!(
+            fs::read(path.join(PUBLIC)).unwrap(),
+            id.public_string().as_bytes()
+        );
+        fs::remove_dir(path.join(BACKUP)).unwrap();
+        store.rotate_identity().unwrap();
+        assert_eq!(fs::read(path.join(BACKUP)).unwrap(), secret);
+    }
 
     #[test]
     fn state_round_trip_rotation_and_expiration_preserve_unrelated_objects() {
