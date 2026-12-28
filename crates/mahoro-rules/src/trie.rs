@@ -1099,7 +1099,12 @@ fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
         .checked_mul(2)
         .and_then(|count| count.checked_add(1))
         .ok_or(DomainError::InvalidStructure)?;
-    if bits.div_ceil(64) > bitmap.len() {
+    // init_index counts set bits in whole words. Padding cannot add nodes.
+    let words = bits.div_ceil(64);
+    if bitmap.len() < words
+        || (!bits.is_multiple_of(64) && bitmap[words - 1] >> (bits % 64) != 0)
+        || bitmap[words..].iter().any(|&word| word != 0)
+    {
         return Err(DomainError::InvalidStructure);
     }
     let mut pending = 1usize;
@@ -1448,6 +1453,23 @@ mod tests {
         assert!(ds.has("baz.qux.com"));
         assert!(!ds.has("a.baz.qux.com"));
         assert!(!ds.has("bar.com"));
+    }
+
+    #[test]
+    fn domain_set_rejects_node_terminators_outside_the_layout() {
+        let mut builder = DomainSetBuilder::new();
+        builder.insert("a").unwrap();
+        let original = builder.build().unwrap();
+        for extra_bit in [3, 5, 63, 64] {
+            let mut set = original.clone();
+            super::set_bit(&mut set.label_bitmap, extra_bit, true);
+            let mut bytes = Vec::new();
+            set.write_bin(&mut bytes).unwrap();
+            assert!(matches!(
+                DomainSet::read_bin(&mut bytes.as_slice()),
+                Err(super::DomainError::InvalidStructure)
+            ));
+        }
     }
 
     #[test]
