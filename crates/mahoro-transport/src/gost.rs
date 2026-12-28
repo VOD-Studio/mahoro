@@ -8,7 +8,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
-use crate::packet_stream::{PacketFrame, PacketMode, PacketReader};
+use crate::packet_stream::{PacketFrame, PacketMode, PacketReader, PacketWriter};
 use crate::socks5::SocksAddr;
 
 const VERSION: u8 = 1;
@@ -220,12 +220,12 @@ fn feature_header(request: &mut Vec<u8>, tag: u8, size: u16) {
     request.extend_from_slice(&size.to_be_bytes());
 }
 
-/// A connected datagram stream that retains partial packets across cancelled reads.
+/// A connected datagram stream that retains partial packets across cancelled reads and writes.
 pub struct Datagrams<IO> {
     destination: SocketAddr,
     mode: PacketMode,
     reader: Mutex<PacketReader<ReadHalf<IO>>>,
-    writer: Mutex<WriteHalf<IO>>,
+    writer: Mutex<PacketWriter<WriteHalf<IO>>>,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> Datagrams<IO> {
@@ -235,10 +235,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Datagrams<IO> {
             destination,
             mode: PacketMode::fixed(SocksAddr::from_socket_addr(destination)),
             reader: Mutex::new(PacketReader::new(reader)),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(PacketWriter::new(writer)),
         }
     }
 
+    /// A cancelled partial send is completed by the next send (see [`PacketWriter`]).
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
         if payload.len() > usize::from(u16::MAX) {
             return Err(io::Error::other(format!(
@@ -252,11 +253,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Datagrams<IO> {
                 self.destination
             )));
         }
-        let mut writer = self.writer.lock().await;
-        self.mode
-            .write(&mut *writer, &SocksAddr::from_socket_addr(target), payload)
+        let target = SocksAddr::from_socket_addr(target);
+        self.writer
+            .lock()
+            .await
+            .write(&self.mode, &target, payload)
             .await?;
-        writer.flush().await?;
         Ok(payload.len())
     }
 
@@ -282,9 +284,29 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Datagrams<IO> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_again_while_finishing_a_partial_datagram_preserves_framing() {
+        let target = "127.0.0.1:53".parse().unwrap();
+        let (io, mut peer) = tokio::io::duplex(1);
+        let socket = Datagrams::new(io, target);
+        assert!(socket.send_to(b"a", target).now_or_never().is_none());
+        assert_eq!(peer.read_u8().await.unwrap(), 0);
+        assert!(socket.send_to(b"b", target).now_or_never().is_none());
+
+        let mut wire = Vec::new();
+        let (sent, read) = tokio::join!(
+            async move { socket.send_to(b"c", target).await },
+            peer.read_to_end(&mut wire)
+        );
+        assert_eq!(sent.unwrap(), 1);
+        read.unwrap();
+        assert_eq!(wire, [1, b'a', 0, 1, b'c']);
+    }
 
     #[tokio::test]
     async fn rejected_connects_report_the_relay_status_on_first_read_without_waiting_for_features()

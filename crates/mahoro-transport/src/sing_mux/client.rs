@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use crate::h2stream::Http2Stream;
 use crate::h2stream::pool::H2Pool;
-use crate::packet_stream::{PacketMode, PacketReader};
+use crate::packet_stream::{PacketMode, PacketReader, PacketWriter};
 use crate::smux::ClientSession as SmuxSession;
 use crate::socks5::SocksAddr;
 use crate::stream_limits::StreamLimits;
@@ -376,7 +376,7 @@ impl<S: StreamSession> StreamPool<S> {
 pub struct MuxDatagrams {
     mode: PacketMode,
     reader: Mutex<PacketReader<ReadHalf<MuxChild>>>,
-    writer: Mutex<WriteHalf<MuxChild>>,
+    writer: Mutex<PacketWriter<WriteHalf<MuxChild>>>,
 }
 
 impl MuxDatagrams {
@@ -385,15 +385,18 @@ impl MuxDatagrams {
         Self {
             mode: PacketMode::socks5(destination),
             reader: Mutex::new(PacketReader::new(reader)),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(PacketWriter::new(writer)),
         }
     }
 
+    /// A cancelled partial send is completed by the next send (see [`PacketWriter`]).
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
         let target = SocksAddr::from_socket_addr(target);
-        let mut writer = self.writer.lock().await;
-        self.mode.write(&mut *writer, &target, payload).await?;
-        writer.flush().await?;
+        self.writer
+            .lock()
+            .await
+            .write(&self.mode, &target, payload)
+            .await?;
         Ok(payload.len())
     }
 
@@ -544,9 +547,43 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ClientStream<IO> {
 mod tests {
     use std::future::ready;
 
+    use futures_util::FutureExt;
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_send_only_finishes_datagrams_that_started() {
+        let (io, mut peer) = tokio::io::duplex(9);
+        let target = "127.0.0.1:53".parse().unwrap();
+        let destination = SocksAddr::from_socket_addr(target);
+        let child = ClientStream::new(Box::new(io) as BoxedMux, 3, &destination)
+            .await
+            .unwrap();
+        let socket = MuxDatagrams::new(child, &destination);
+
+        // The handshake fills the pipe, so this send has no wire bytes to finish.
+        assert!(socket.send_to(b"discard", target).now_or_never().is_none());
+        let mut header = [0; 9];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, [0, 3, 1, 127, 0, 0, 1, 0, 53]);
+
+        // Now the address and length fit, but not the payload.
+        assert!(socket.send_to(b"a", target).now_or_never().is_none());
+        let mut wire = Vec::new();
+        let (sent, read) = tokio::join!(
+            async move { socket.send_to(b"b", target).await },
+            peer.read_to_end(&mut wire)
+        );
+        assert_eq!(sent.unwrap(), 1);
+        read.unwrap();
+        assert_eq!(
+            wire,
+            [
+                1, 127, 0, 0, 1, 0, 53, 0, 1, b'a', 1, 127, 0, 0, 1, 0, 53, 0, 1, b'b'
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn resumes_the_remote_error_after_a_partial_response() {

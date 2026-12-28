@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::sync::Mutex;
 
 use crate::{
-    packet_stream::{PacketFrame, PacketMode, PacketReader},
+    packet_stream::{PacketFrame, PacketMode, PacketReader, PacketWriter},
     socks5::SocksAddr,
 };
 
@@ -57,7 +57,7 @@ impl UotVersion {
 
 pub struct UotClient<IO> {
     reader: Mutex<PacketReader<ReadHalf<IO>>>,
-    writer: Mutex<WriteHalf<IO>>,
+    writer: Mutex<PacketWriter<WriteHalf<IO>>>,
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
@@ -75,10 +75,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             reader: Mutex::new(PacketReader::new(reader)),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(PacketWriter::new(writer)),
         })
     }
 
+    /// A cancelled partial send is completed by the next send (see [`PacketWriter`]).
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
         if payload.len() > usize::from(u16::MAX) {
             return Err(io::Error::new(
@@ -86,11 +87,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
                 "UDP-over-TCP payload too large",
             ));
         }
-        let frame = PacketMode::UOT.encode(&SocksAddr::from_socket_addr(target), payload)?;
-
-        let mut writer = self.writer.lock().await;
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
+        let target = SocksAddr::from_socket_addr(target);
+        self.writer
+            .lock()
+            .await
+            .write(&PacketMode::UOT, &target, payload)
+            .await?;
         Ok(payload.len())
     }
 
@@ -127,7 +129,33 @@ fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_send_preserves_the_address_length_and_payload_on_reuse() {
+        let initial = "127.0.0.1:53".parse().unwrap();
+        let other = "127.0.0.1:54".parse().unwrap();
+        let first = [0, 127, 0, 0, 1, 0, 53, 0, 3, b'd', b'n', b's'];
+        let second = [0, 127, 0, 0, 1, 0, 54, 0, 1, b'!'];
+        let expected = [first.as_slice(), second.as_slice()].concat();
+        for split in [1, 8, 10] {
+            let (io, mut peer) = tokio::io::duplex(split);
+            let uot = UotClient::connect(io, UotVersion::Legacy, initial)
+                .await
+                .unwrap();
+            assert!(uot.send_to(b"dns", initial).now_or_never().is_none());
+            let mut wire = Vec::new();
+            let (sent, read) = tokio::join!(
+                async move { uot.send_to(b"!", other).await },
+                peer.read_to_end(&mut wire)
+            );
+            assert_eq!(sent.unwrap(), 1);
+            read.unwrap();
+            assert_eq!(wire, expected, "cancelled after {split} bytes");
+        }
+    }
 
     #[tokio::test]
     async fn resumes_a_partial_frame_after_cancelling_receive() {

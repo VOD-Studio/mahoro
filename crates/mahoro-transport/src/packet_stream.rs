@@ -67,6 +67,46 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
     }
 }
 
+/// Writes and flushes complete datagrams on one reusable stream.
+///
+/// Cancellation before the first byte discards that datagram. Once a prefix has
+/// been written, the next call finishes the pending frame before starting its
+/// own. Retrying the same payload is a new datagram, not an exactly-once retry.
+pub struct PacketWriter<W> {
+    stream: W,
+    frame: io::Cursor<Vec<u8>>,
+}
+
+impl<W: AsyncWrite + Unpin> PacketWriter<W> {
+    pub fn new(stream: W) -> Self {
+        Self {
+            stream,
+            frame: io::Cursor::default(),
+        }
+    }
+
+    pub async fn write(
+        &mut self,
+        mode: &PacketMode,
+        address: &SocksAddr,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        if self.frame.position() != 0 {
+            self.finish().await?;
+        }
+        mode.encode(address, payload, self.frame.get_mut())?;
+        self.finish().await
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        // write_all_buf advances the cursor on every successful short write.
+        self.stream.write_all_buf(&mut self.frame).await?;
+        self.stream.flush().await?;
+        self.frame.set_position(0);
+        Ok(())
+    }
+}
+
 /// Address encoding for datagrams with a two-byte payload length.
 pub struct PacketMode {
     address: AddressMode,
@@ -120,7 +160,8 @@ impl PacketMode {
         }
     }
 
-    pub(crate) fn encode(&self, address: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+    fn encode(&self, address: &SocksAddr, payload: &[u8], frame: &mut Vec<u8>) -> io::Result<()> {
+        frame.clear();
         if self.packetaddr {
             if !self.can_reply() {
                 return Err(io::Error::new(
@@ -131,7 +172,8 @@ impl PacketMode {
             let target = address.to_socket_addr().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "packetaddr: fqdn unsupported")
             })?;
-            return packetaddr::encode_frame(target, payload);
+            *frame = packetaddr::encode_frame(target, payload)?;
+            return Ok(());
         }
         let length = u16::try_from(payload.len()).map_err(|_| {
             io::Error::new(
@@ -139,12 +181,12 @@ impl PacketMode {
                 "length-prefixed UDP payload too large",
             )
         })?;
-        let mut frame = Vec::with_capacity(payload.len() + 21);
+        frame.reserve(payload.len() + 21);
         match &self.address {
             AddressMode::Fixed(_) => {}
-            AddressMode::Socks5 => address.encode(&mut frame)?,
+            AddressMode::Socks5 => address.encode(frame)?,
             AddressMode::Uot => {
-                address.encode(&mut frame)?;
+                address.encode(frame)?;
                 frame[0] = match address {
                     SocksAddr::Ipv4(..) => 0,
                     SocksAddr::Ipv6(..) => 1,
@@ -154,16 +196,20 @@ impl PacketMode {
         }
         frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(payload);
-        Ok(frame)
+        Ok(())
     }
 
+    /// Writes one frame without flushing. If cancelled, discard the stream;
+    /// use [`PacketWriter`] to continue sending after cancellation.
     pub async fn write(
         &self,
         io: &mut (impl AsyncWrite + Unpin),
         address: &SocksAddr,
         payload: &[u8],
     ) -> io::Result<()> {
-        io.write_all(&self.encode(address, payload)?).await
+        let mut frame = Vec::new();
+        self.encode(address, payload, &mut frame)?;
+        io.write_all(&frame).await
     }
 
     fn decode_address(&self, data: &[u8]) -> io::Result<(SocksAddr, usize)> {
