@@ -236,7 +236,7 @@ function apply(s, firewall) {
 	// alive without copying a second binary into the router's RAM filesystem.
 	assert(execute(['ln', '/usr/bin/mahoro', tools + '/core-' + next]));
 	assert(fs.writefile(run + '/candidate', next));
-	let changed = false;
+	let changed = false, published = false;
 	try {
 		reason = 'Candidate did not become ready';
 		assert(launch(next));
@@ -245,10 +245,20 @@ function apply(s, firewall) {
 			assert(execute(['nft', '-f', home + '/rules.nft']));
 			changed = true;
 		}
-		commit(s);
+		// Do not commit UCI until the active marker has been published. The
+		// init lock keeps status and subsequent applies out until commit returns.
+		reason = 'Unable to publish active service';
 		assert(fs.rename(run + '/candidate', run + '/active'));
+		published = true;
+		commit(s);
 	} catch (err) {
 		let restored = active ? launch(active) : execute([tools + '/supervise', 'stop']);
+		if (published) {
+			let marker = active
+				? fs.writefile(run + '/candidate', active) && fs.rename(run + '/candidate', run + '/active')
+				: fs.unlink(run + '/active');
+			restored = marker && restored;
+		}
 		if (changed) {
 			if (owned())
 				restored = execute(['nft', 'delete', 'table', 'inet', 'mahoro']) && restored;

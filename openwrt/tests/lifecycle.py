@@ -218,6 +218,23 @@ def authorized_ui():
     assert json.loads(config.read_text())["secret"] not in str(rpc(owner, "mahoro", "status", {}))
     assert fetch([], "127.0.0.1", "127.0.0.1", 19090, "/version") == 401
 
+    # A mount point cannot be replaced by rename, even as namespace root.
+    # Fail each publication step after the service and firewall have gone live.
+    marker = root / "var/run/mahoro/active"
+    changed = {"enabled": True, "intercept": True, "clients": CLIENT, "bypass": ""}
+    for target, message in [(marker, "Unable to publish active service"),
+                            (root / "etc/config/mahoro", "Unable to persist client settings")]:
+        run("mount", "--bind", target, target)
+        try:
+            result = rpc(owner, "mahoro", "apply", changed)[1]
+            assert not result["ok"] and result["message"] == message, result
+        finally:
+            run("umount", target)
+        assert marker.read_text() == slot
+        assert read("uci", "get", "mahoro.main.bypass") == BYPASS
+        wait_running("previous service after failed publication")
+        connectivity(True)
+
 
 def lifecycle():
     network()
