@@ -1,18 +1,61 @@
 //! Network routing for configured DNS upstream connections.
 
 use std::fmt::Debug;
-use std::future::Future;
+use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
+use lru::LruCache;
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::resolver::DnsError;
 
 pub const RESPECT_RULES_TAG: &str = "RULES";
+
+// The bootstrap resolver outlives runtime nameserver changes. Redirects can
+// also introduce arbitrarily many origins even with one configured server.
+pub(crate) const MAX_POOLED_CLIENTS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
+#[derive(Debug)]
+pub(crate) struct ClientPool<K: Eq + Hash, V>(Mutex<Option<LruCache<K, Arc<V>>>>);
+
+impl<K: Eq + Hash, V> Default for ClientPool<K, V> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<K: Eq + Hash, V> ClientPool<K, V> {
+    pub(crate) fn reset(&self) {
+        let clients = self.0.lock().take();
+        drop(clients);
+    }
+
+    pub(crate) fn client(
+        &self,
+        key: K,
+        create: impl FnOnce(&K) -> Result<V, DnsError>,
+    ) -> Result<Arc<V>, DnsError> {
+        let mut guard = self.0.lock();
+        let clients = guard.get_or_insert_with(|| LruCache::new(MAX_POOLED_CLIENTS));
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(create(&key)?);
+        // Active exchanges retain their own reference. Never tear down a
+        // transport or abort its drivers under the registry lock.
+        let evicted = clients.push(key, client.clone());
+        drop(guard);
+        drop(evicted);
+        Ok(client)
+    }
+}
 
 pub trait DnsStream: AsyncRead + AsyncWrite + Send + Unpin {}
 

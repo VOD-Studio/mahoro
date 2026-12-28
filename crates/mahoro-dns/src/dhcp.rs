@@ -1,9 +1,8 @@
 //! Discover DNS servers from DHCPv4 offers without acquiring a lease.
 
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
@@ -14,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::{Instant, timeout};
 
 use crate::resolver::DnsError;
+use crate::upstream::ClientPool;
 
 const INTERFACE_TTL: Duration = Duration::from_secs(20);
 const DNS_SERVERS_TTL: Duration = Duration::from_secs(60 * 60);
@@ -25,17 +25,13 @@ type Servers = Arc<[SocketAddr]>;
 type DiscoveryResult = Result<Servers, Arc<DnsError>>;
 
 #[derive(Debug, Default)]
-pub(crate) struct DhcpPool(Mutex<HashMap<String, Arc<DhcpClient>>>);
+pub(crate) struct DhcpPool(ClientPool<String, DhcpClient>);
 
 impl DhcpPool {
     pub(crate) async fn servers(&self, name: &str) -> Result<Servers, DnsError> {
         let client = self
             .0
-            .lock()
-            .expect("DHCP registry mutex poisoned")
-            .entry(name.to_owned())
-            .or_default()
-            .clone();
+            .client(name.to_owned(), |_| Ok(DhcpClient::default()))?;
         client.servers(name).await
     }
 }

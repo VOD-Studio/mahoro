@@ -1,6 +1,6 @@
 //! DNS-over-TLS with a bounded pool of idle streams per upstream.
 
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -11,12 +11,12 @@ use mahoro_tls::client::{TlsClient, TlsClientOptions};
 
 use crate::quic_socket::TlsUpstream;
 use crate::resolver::DnsError;
-use crate::upstream::{DnsStream, FramedDnsQuery};
+use crate::upstream::{ClientPool, DnsStream, FramedDnsQuery};
 
 const MAX_IDLE_CONNECTIONS: usize = 8;
 
 #[derive(Default)]
-pub(crate) struct DotPool(Mutex<HashMap<TlsUpstream, Arc<DotClient>>>);
+pub(crate) struct DotPool(ClientPool<TlsUpstream, DotClient>);
 
 impl fmt::Debug for DotPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -26,8 +26,7 @@ impl fmt::Debug for DotPool {
 
 impl DotPool {
     pub(crate) fn reset(&self) {
-        let clients = std::mem::take(&mut *self.0.lock().expect("DoT client pool mutex poisoned"));
-        drop(clients);
+        self.0.reset();
     }
 
     pub async fn exchange<F>(
@@ -63,15 +62,7 @@ impl DotPool {
         if crate::resolver::request::isolated() {
             return DotClient::new(&target, tls).map(Arc::new);
         }
-        let mut clients = self.0.lock().expect("DoT client pool mutex poisoned");
-        Ok(match clients.entry(target) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let client = Arc::new(DotClient::new(entry.key(), tls)?);
-                entry.insert(client.clone());
-                client
-            }
-        })
+        self.0.client(target, |target| DotClient::new(target, tls))
     }
 }
 

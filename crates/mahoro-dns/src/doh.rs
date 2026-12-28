@@ -1,6 +1,5 @@
 //! DNS-over-HTTPS over TCP with HTTP/2 negotiation and connection reuse.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,9 +27,10 @@ use url::Url;
 
 use crate::quic_socket::TlsUpstream;
 use crate::resolver::DnsError;
-use crate::upstream::DnsStream;
+use crate::upstream::{ClientPool, DnsStream};
 
 pub(crate) const DNS_MEDIA_TYPE: &str = "application/dns-message";
+pub(crate) const MAX_DOH_REQUESTS: u8 = 10;
 const HTTP1_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const HTTP1_IDLE_PER_ORIGIN: usize = 2;
 
@@ -79,7 +79,7 @@ impl DohRequest {
             id,
             authorization,
             referer: None,
-            redirects_left: 9,
+            redirects_left: MAX_DOH_REQUESTS - 1,
         })
     }
 
@@ -106,9 +106,9 @@ impl DohRequest {
 
     pub fn redirected(self, location: header::HeaderValue) -> Result<Self, DnsError> {
         if self.redirects_left == 0 {
-            return Err(DnsError::ResolveFailed(
-                "stopped after 10 DoH requests".into(),
-            ));
+            return Err(DnsError::ResolveFailed(format!(
+                "stopped after {MAX_DOH_REQUESTS} DoH requests"
+            )));
         }
         let location = location.to_str().map_err(hyper_error)?;
         let previous_uri = self.uri.to_string();
@@ -199,11 +199,11 @@ pub(crate) fn basic_authorization(url: &Url) -> Option<header::HeaderValue> {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DohPlainPool(Mutex<HashMap<TlsUpstream, Arc<PlainDohClient>>>);
+pub(crate) struct DohPlainPool(ClientPool<TlsUpstream, PlainDohClient>);
 
 impl DohPlainPool {
     pub fn reset(&self) {
-        self.0.lock().expect("plain DoH client pool lock").clear();
+        self.0.reset();
     }
 
     pub async fn exchange<F>(
@@ -219,13 +219,7 @@ impl DohPlainPool {
         if isolated() {
             return PlainDohClient::default().exchange(request, open).await;
         }
-        let client = self
-            .0
-            .lock()
-            .expect("plain DoH client pool lock")
-            .entry(target)
-            .or_default()
-            .clone();
+        let client = self.0.client(target, |_| Ok(PlainDohClient::default()))?;
         client.exchange(request, open).await
     }
 }
@@ -326,12 +320,11 @@ impl PlainConnection {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DohTcpPool(Mutex<HashMap<(TlsUpstream, bool), Arc<DohTcpClient>>>);
+pub(crate) struct DohTcpPool(ClientPool<(TlsUpstream, bool), DohTcpClient>);
 
 impl DohTcpPool {
     pub(crate) fn reset(&self) {
-        let clients = std::mem::take(&mut *self.0.lock().expect("DoH TCP client pool lock"));
-        drop(clients);
+        self.0.reset();
     }
 
     pub async fn exchange<F>(
@@ -351,18 +344,9 @@ impl DohTcpPool {
                 .exchange(request, &open)
                 .await;
         }
-        let client = {
-            let mut clients = self.0.lock().expect("DoH TCP client pool lock");
-            let key = (target, allow_http2);
-            match clients.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let client = Arc::new(DohTcpClient::new(&entry.key().0, tls, allow_http2)?);
-                    entry.insert(client.clone());
-                    client
-                }
-            }
-        };
+        let client = self.0.client((target, allow_http2), |(target, h2)| {
+            DohTcpClient::new(target, tls, *h2)
+        })?;
         client.exchange(request, &open).await
     }
 }
@@ -555,4 +539,70 @@ pub(crate) fn decode_doh_response(wire: &[u8]) -> Result<Message, DnsError> {
 
 fn hyper_error(error: impl std::fmt::Display) -> DnsError {
     DnsError::Proto(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    use super::*;
+    use crate::upstream::MAX_POOLED_CLIENTS;
+
+    async fn exchange(
+        pool: &DohPlainPool,
+        origin: usize,
+        existing: Option<DuplexStream>,
+    ) -> DuplexStream {
+        let target = TlsUpstream {
+            host: format!("redirect-{origin}.test"),
+            port: 80,
+            security: Default::default(),
+            route: None,
+        };
+        let request = DohRequest::new(&target, "http", "/dns-query", &[0; 12], None).unwrap();
+        let stream = Cell::new(None);
+        let mut peer = existing.unwrap_or_else(|| {
+            let (client, peer) = tokio::io::duplex(1024);
+            stream.set(Some(client));
+            peer
+        });
+        let exchange = pool.exchange(target, &request, || {
+            let client = stream
+                .take()
+                .expect("hot origin should reuse its connection");
+            std::future::ready(Ok(Box::new(client) as Box<dyn DnsStream>))
+        });
+        let (response, ()) = tokio::join!(exchange, async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+                .await
+                .unwrap();
+            peer.write_all(&[0; 12]).await.unwrap();
+        });
+        assert!(matches!(response.unwrap(), DohResponse::Answer(_)));
+        peer
+    }
+
+    #[tokio::test]
+    async fn origin_churn_closes_cold_doh_connections_but_reuses_recent_ones() {
+        let pool = DohPlainPool::default();
+        let hot = exchange(&pool, 0, None).await;
+        let mut cold = exchange(&pool, 1, None).await;
+        let mut peers = Vec::new();
+        for origin in 2..MAX_POOLED_CLIENTS.get() {
+            peers.push(exchange(&pool, origin, None).await);
+        }
+        let hot = exchange(&pool, 0, Some(hot)).await;
+        peers.push(exchange(&pool, MAX_POOLED_CLIENTS.get(), None).await);
+        let read = tokio::time::timeout(Duration::from_secs(1), cold.read(&mut [0])).await;
+        assert_eq!(
+            read.expect("eviction must stop the idle driver").unwrap(),
+            0
+        );
+        exchange(&pool, 0, Some(hot)).await;
+    }
 }

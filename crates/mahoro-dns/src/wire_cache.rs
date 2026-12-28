@@ -64,6 +64,46 @@ struct InFlight {
     shared: bool,
 }
 
+// A process-wide cache can outlive the runtime driving a lookup. Remove the
+// exact flight on task cancellation or unwind, before closing its channel.
+struct Producer {
+    cache: Arc<WireCache>,
+    key: Query,
+    request: Option<PendingQuery>,
+    result: PendingSender,
+}
+
+impl Producer {
+    fn publish(&mut self, answer: PendingResult, may_retry: bool) -> bool {
+        let request = self.request.take().expect("active DNS flight");
+        let next = self.cache.finish(&self.key, &request, &answer, may_retry);
+        drop(request);
+        self.result.send_replace(Some(answer));
+        if let Some((result, request)) = next {
+            self.result = result;
+            self.request = Some(request);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        if let Some(request) = &self.request {
+            let mut state = self.cache.0.lock();
+            if state
+                .pending
+                .get(&self.key)
+                .is_some_and(|flight| flight.query.same_channel(request))
+            {
+                state.pending.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Extracts an unescaped plain ASCII hostname (without trailing dot) if eligible
 /// for the inline UDP fast path.
 fn plain_ascii_owner(name: &Name) -> Option<String> {
@@ -754,38 +794,18 @@ impl WireCache {
                 Some(entry) if !pause_background => Some((entry, now)),
                 _ => None,
             };
-            // A dropped upstream task closes its channel without publishing a result.
-            // A later request must start a new one, even when refreshing a stale answer.
-            let pending = if let Some(pending) = state.pending.get_mut(query)
-                && pending.query.has_changed().is_ok()
-            {
+            let pending = if let Some(pending) = state.pending.get_mut(query) {
                 pending.shared = true;
                 pending.query.clone()
             } else {
                 let (result, pending) = watch::channel(None);
-                let cache = self.clone();
-                let key = query.clone();
                 let (upstream, retry) = prepare();
-                let request = pending.clone();
-                tokio::spawn(async move {
-                    let answer = upstream
-                        .await
-                        .map(|value| Arc::new(value.into()))
-                        .map_err(Arc::new);
-                    let next = cache.finish(&key, &request, &answer, retry.is_some());
-                    drop(request);
-                    result.send_replace(Some(answer));
-                    drop(result);
-                    if let (Some(fetch), Some((result, request))) = (retry, next) {
-                        let answer = fetch()
-                            .await
-                            .map(|value| Arc::new(value.into()))
-                            .map_err(Arc::new);
-                        cache.finish(&key, &request, &answer, false);
-                        drop(request);
-                        result.send_replace(Some(answer));
-                    }
-                });
+                let mut producer = Producer {
+                    cache: self.clone(),
+                    key: query.clone(),
+                    request: Some(pending.clone()),
+                    result,
+                };
                 state.pending.insert(
                     query.clone(),
                     InFlight {
@@ -793,6 +813,23 @@ impl WireCache {
                         shared: false,
                     },
                 );
+                // A shutting-down runtime can drop the task inside spawn.
+                drop(state);
+                tokio::spawn(async move {
+                    let answer = upstream
+                        .await
+                        .map(|value| Arc::new(value.into()))
+                        .map_err(Arc::new);
+                    if producer.publish(answer, retry.is_some())
+                        && let Some(fetch) = retry
+                    {
+                        let answer = fetch()
+                            .await
+                            .map(|value| Arc::new(value.into()))
+                            .map_err(Arc::new);
+                        producer.publish(answer, false);
+                    }
+                });
                 pending
             };
             (stale, pending)
@@ -1104,6 +1141,30 @@ mod tests {
         assert!(cache.0.lock().pending.is_empty());
     }
 
+    #[test]
+    fn runtime_shutdown_releases_abandoned_flights_without_another_lookup() {
+        let cache = Arc::new(WireCache::new(2, CacheAlgorithm::Lru));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for n in 0..8 {
+                let key = Query::query(
+                    Name::from_ascii(format!("{n}.test.")).unwrap(),
+                    RecordType::A,
+                );
+                tokio::select! {
+                    biased;
+                    _ = cache.exchange(&key, std::future::pending) => panic!("unexpected response"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+        });
+        assert_eq!(cache.0.lock().pending.len(), 8);
+        drop(runtime);
+        assert!(cache.0.lock().pending.is_empty());
+    }
+
     #[tokio::test]
     async fn a_failed_producer_does_not_leave_a_closed_pending_entry() {
         let cache = Arc::new(WireCache::new(2, CacheAlgorithm::Lru));
@@ -1114,6 +1175,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(cache.0.lock().pending.is_empty());
         assert!(
             cache
                 .exchange(&key, || async { Ok(Message::query()) })

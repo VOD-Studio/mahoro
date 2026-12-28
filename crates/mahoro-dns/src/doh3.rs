@@ -1,10 +1,10 @@
 //! DNS-over-HTTPS using a persistent HTTP/3 connection per upstream.
 
-use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::quic_socket::Endpoint;
@@ -14,17 +14,21 @@ use hickory_proto::op::Message;
 use hyper::body::{Buf, Bytes};
 use hyper::http::uri::Authority;
 use hyper::{StatusCode, Version, header};
+use lru::LruCache;
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::{Http3Connection, Http3OpenStreams};
 use quinn_jls::{ClientConfig, Connection};
 use tokio::task::JoinSet;
 
-use crate::doh::{DohRequest, DohResponse, decode_doh_response, redirect_location};
+use crate::doh::{
+    DohRequest, DohResponse, MAX_DOH_REQUESTS, decode_doh_response, redirect_location,
+};
 use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
+use crate::upstream::ClientPool;
 
 #[derive(Default)]
-pub(crate) struct Doh3Pool(Mutex<HashMap<(TlsUpstream, bool), Arc<Doh3Client>>>);
+pub(crate) struct Doh3Pool(ClientPool<(TlsUpstream, bool), Doh3Client>);
 
 impl fmt::Debug for Doh3Pool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,8 +38,7 @@ impl fmt::Debug for Doh3Pool {
 
 impl Doh3Pool {
     pub(crate) fn reset(&self) {
-        let clients = std::mem::take(&mut *self.0.lock().expect("DoH3 client pool lock"));
-        drop(clients);
+        self.0.reset();
     }
 
     pub fn client(
@@ -48,27 +51,29 @@ impl Doh3Pool {
         if crate::resolver::request::isolated() {
             return Doh3Client::new(&target, tls).map(Arc::new);
         }
-        let mut clients = self.0.lock().expect("DoH3 client pool lock");
-        let key = (target, prefer_h3);
-        if let Some(client) = clients.get(&key) {
-            return Ok(client.clone());
-        }
-        let client = Arc::new(Doh3Client::new(&key.0, tls)?);
-        clients.insert(key, client.clone());
-        Ok(client)
+        self.0.client((target, prefer_h3), |(target, _)| {
+            Doh3Client::new(target, tls)
+        })
     }
 }
 
 pub(crate) struct Doh3Client {
     config: ClientConfig,
     server_name: String,
-    sessions: tokio::sync::Mutex<HashMap<Authority, Doh3Session>>,
+    sessions: tokio::sync::Mutex<LruCache<Authority, Doh3Sender>>,
     prefer_h3: tokio::sync::Mutex<Option<bool>>,
+}
+
+// Redirects share the original dial address but not the HTTP authority.
+// A live stream must keep its carrier and drivers alive across LRU eviction.
+#[derive(Clone)]
+struct Doh3Sender {
+    sender: SendRequest<Http3OpenStreams, Bytes>,
+    session: Arc<Doh3Session>,
 }
 
 struct Doh3Session {
     connection: Connection,
-    sender: SendRequest<Http3OpenStreams, Bytes>,
     _endpoint: Endpoint,
     _driver: JoinSet<()>,
 }
@@ -84,7 +89,10 @@ impl Doh3Client {
         Ok(Self {
             config: target.client_config("h3", tls, quinn_jls::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
-            sessions: tokio::sync::Mutex::default(),
+            // Keep up to one full redirect chain warm per upstream.
+            sessions: tokio::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(usize::from(MAX_DOH_REQUESTS)).unwrap(),
+            )),
             prefer_h3: tokio::sync::Mutex::new(None),
         })
     }
@@ -148,26 +156,32 @@ impl Doh3Client {
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
         let authority = request.authority();
-        let (mut sender, mut connection, reused) = self.sender(authority, open).await?;
+        let (mut active, reused) = self.sender(authority, open).await?;
         let mut retries = if reused { 2 } else { 0 };
         loop {
-            match send_request(&mut sender, request).await {
+            match send_request(&mut active.sender, request).await {
                 Ok(response) => return Ok(response),
                 Err(error) => {
-                    let retry =
-                        error.retry || connection.close_reason().is_some_and(retry_connection);
+                    let retry = error.retry
+                        || active
+                            .session
+                            .connection
+                            .close_reason()
+                            .is_some_and(retry_connection);
                     let mut sessions = self.sessions.lock().await;
-                    if sessions.get(authority).is_some_and(|current| {
-                        current.connection.stable_id() == connection.stable_id()
-                    }) {
-                        sessions.remove(authority);
+                    if sessions
+                        .peek(authority)
+                        .is_some_and(|current| Arc::ptr_eq(&current.session, &active.session))
+                    {
+                        sessions.pop(authority);
                     }
                     drop(sessions);
+                    drop(active);
                     if retries == 0 || !retry {
                         return Err(error.cause);
                     }
                     retries -= 1;
-                    (sender, connection, _) = self.sender(authority, open).await?;
+                    (active, _) = self.sender(authority, open).await?;
                 }
             }
         }
@@ -177,17 +191,17 @@ impl Doh3Client {
         &self,
         authority: &Authority,
         open: &impl Fn() -> F,
-    ) -> Result<(SendRequest<Http3OpenStreams, Bytes>, Connection, bool), DnsError>
+    ) -> Result<(Doh3Sender, bool), DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
         let mut sessions = self.sessions.lock().await;
         if let Some(current) = sessions.get(authority)
-            && current.connection.close_reason().is_none()
+            && current.session.connection.close_reason().is_none()
         {
-            return Ok((current.sender.clone(), current.connection.clone(), true));
+            return Ok((current.clone(), true));
         }
-        sessions.retain(|_, session| session.connection.close_reason().is_none());
+        sessions.retain(|_, current| current.session.connection.close_reason().is_none());
         // The reference dials the original endpoint and TLS name even when the
         // redirect changes HTTP authority.
         let (endpoint, addr) = open().await?;
@@ -204,16 +218,18 @@ impl Doh3Client {
         tasks.spawn(async move {
             driver.wait_idle().await;
         });
-        sessions.insert(
-            authority.clone(),
-            Doh3Session {
-                connection: connection.clone(),
-                sender: sender.clone(),
+        let active = Doh3Sender {
+            sender,
+            session: Arc::new(Doh3Session {
+                connection,
                 _endpoint: endpoint,
                 _driver: tasks,
-            },
-        );
-        Ok((sender, connection, false))
+            }),
+        };
+        let evicted = sessions.push(authority.clone(), active.clone());
+        drop(sessions);
+        drop(evicted);
+        Ok((active, false))
     }
 }
 

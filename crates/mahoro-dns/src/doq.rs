@@ -1,10 +1,9 @@
 //! DNS over dedicated QUIC connections (RFC 9250).
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::quic_socket::Endpoint;
@@ -16,14 +15,14 @@ use tokio::io::AsyncReadExt;
 
 use crate::quic_socket::{TlsUpstream, retry_connection};
 use crate::resolver::DnsError;
+use crate::upstream::ClientPool;
 
 #[derive(Debug, Default)]
-pub(crate) struct DoqPool(Mutex<HashMap<TlsUpstream, Arc<DoqClient>>>);
+pub(crate) struct DoqPool(ClientPool<TlsUpstream, DoqClient>);
 
 impl DoqPool {
     pub(crate) fn reset(&self) {
-        let clients = std::mem::take(&mut *self.0.lock().expect("DoQ client pool lock"));
-        drop(clients);
+        self.0.reset();
     }
 
     /// Opens a connection only on a cache miss, then multiplexes queries on distinct streams.
@@ -53,13 +52,7 @@ impl DoqPool {
         if crate::resolver::request::isolated() {
             return DoqClient::new(&target, tls).map(Arc::new);
         }
-        let mut clients = self.0.lock().expect("DoQ client pool lock");
-        if let Some(client) = clients.get(&target) {
-            return Ok(client.clone());
-        }
-        let client = Arc::new(DoqClient::new(&target, tls)?);
-        clients.insert(target, client.clone());
-        Ok(client)
+        self.0.client(target, |target| DoqClient::new(target, tls))
     }
 }
 
