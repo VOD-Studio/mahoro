@@ -83,7 +83,7 @@ struct GroupMembers {
     exclude_types: Vec<String>,
     disable_udp: bool,
     fallback: ProxySnapshot,
-    test_url: String,
+    test_url: Arc<str>,
     failures: Option<Arc<DialFailures>>,
     chain: Option<Box<chain::Chain>>,
     cache: RwLock<Option<GroupSnapshot>>,
@@ -100,10 +100,20 @@ impl GroupMembers {
             exclude_types: Vec::new(),
             disable_udp: false,
             fallback: ProxySnapshot::default(),
-            test_url: String::new(),
+            test_url: Arc::default(),
             failures: None,
             chain: None,
             cache: RwLock::new(None),
+        }
+    }
+
+    fn watch_test_url(&self, members: &ProxySnapshot) {
+        if !self.test_url.is_empty() {
+            for member in members.iter() {
+                if let Some(store) = member.delay_store() {
+                    store.watch_test_url(&self.test_url);
+                }
+            }
         }
     }
 
@@ -286,6 +296,7 @@ impl GroupMembers {
         } else {
             members.into()
         };
+        self.watch_test_url(&members);
         *cache = Some(GroupSnapshot {
             inputs,
             members: members.clone(),
@@ -572,7 +583,12 @@ impl UrlTestGroup {
             return Err(format!("url-test group `{name}` has no proxies"));
         }
         let mut proxies = GroupMembers::fixed(proxies);
-        proxies.test_url = test_url;
+        proxies.test_url = if test_url.is_empty() {
+            DEFAULT_TEST_URL.into()
+        } else {
+            test_url.into()
+        };
+        proxies.watch_test_url(&proxies.configured);
         Ok(Self::with_members(
             name, proxies, tolerance, timeout, None, meta,
         ))
@@ -580,15 +596,12 @@ impl UrlTestGroup {
 
     fn with_members(
         name: String,
-        mut proxies: GroupMembers,
+        proxies: GroupMembers,
         tolerance: u16,
         timeout: Duration,
         fixed: Option<&str>,
         meta: GroupMeta,
     ) -> Self {
-        if proxies.test_url.is_empty() {
-            proxies.test_url = DEFAULT_TEST_URL.to_owned();
-        }
         Self {
             name,
             proxies,
@@ -1272,7 +1285,7 @@ impl PlannedGroup {
             exclude_types: self.exclude_types.clone(),
             disable_udp: self.disable_udp,
             fallback: Arc::from([fallback.clone()]),
-            test_url: url,
+            test_url: url.into(),
             chain: self
                 .chain_health
                 .then(|| Box::new(chain::Chain::new(self.timeout))),
@@ -1285,6 +1298,12 @@ impl PlannedGroup {
             }),
             cache: RwLock::new(None),
         };
+        if automatic {
+            members.watch_test_url(&members.configured);
+            for source in &members.sources {
+                members.watch_test_url(&source.proxies());
+            }
+        }
         let meta = self.meta.clone();
         let name = name.clone();
         Ok(match &self.kind {

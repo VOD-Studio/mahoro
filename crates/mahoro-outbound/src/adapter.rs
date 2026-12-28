@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hickory_proto::op::Message;
-use history::HistoryQueue;
+use history::{HistoryQueue, UrlHistories};
 use indexmap::IndexMap;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata};
@@ -422,7 +422,7 @@ pub struct DelayStore {
     #[cfg(feature = "embed")]
     route_signals: Mutex<Vec<Weak<crate::group::RouteSignal>>>,
     history: HistoryQueue<DelayHistory>,
-    urls: RwLock<BTreeMap<String, HistoryQueue<DelayHistory>>>,
+    urls: RwLock<UrlHistories>,
 }
 
 impl Default for DelayStore {
@@ -469,47 +469,41 @@ impl DelayStore {
     }
 
     fn record_probe(&self, url: &str, delay: u16, url_delay: u16) {
+        let mut urls = self
+            .urls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let time = OffsetDateTime::now_utc();
         self.history.push(|| DelayHistory { time, delay });
-        let sample = || DelayHistory {
-            time,
-            delay: url_delay,
-        };
-        if let Ok(urls) = self.urls.read()
-            && let Some(history) = urls.get(url)
-        {
-            history.push(sample);
-            return;
-        }
-        if let Ok(mut urls) = self.urls.write() {
-            urls.entry(url.to_owned())
-                .or_insert_with(|| HistoryQueue::new(MAX_DELAY_HISTORY))
-                .push(sample);
-        }
+        urls.push(
+            url,
+            DelayHistory {
+                time,
+                delay: url_delay,
+            },
+        );
+    }
+
+    pub(crate) fn watch_test_url(&self, url: &Arc<str>) {
+        self.urls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .watch(url);
     }
 
     pub(crate) fn last_delay_for_url(&self, url: &str) -> Option<u16> {
-        self.urls.read().ok()?.get(url)?.last(|sample| sample.delay)
+        self.urls
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last(url)
     }
 
+    /// Recent probe URLs, ordered by name for controller snapshots.
     pub fn url_history(&self) -> BTreeMap<String, UrlHistory> {
         self.urls
             .read()
-            .map(|urls| {
-                urls.iter()
-                    .map(|(url, history)| {
-                        let history = history.snapshot();
-                        (
-                            url.clone(),
-                            UrlHistory {
-                                alive: history.last().is_none_or(|sample| sample.delay > 0),
-                                history,
-                            },
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
     }
 
     /// Returns a snapshot of the recorded history.
