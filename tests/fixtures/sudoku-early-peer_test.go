@@ -33,7 +33,7 @@ var earlyParityScenarios = []earlyParityScenario{
 func (p earlyParityScenario) config() EarlyCodecConfig {
 	return EarlyCodecConfig{
 		PSK: ClientAEADSeed(earlyParityKey), AEAD: p.aead,
-		EnablePureDownlink: p.pure, PaddingMin: 3, PaddingMax: 7,
+		EnablePureDownlink: p.pure, PaddingMax: 7,
 	}
 }
 

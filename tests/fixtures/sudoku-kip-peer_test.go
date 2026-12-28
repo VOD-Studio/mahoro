@@ -135,7 +135,7 @@ func TestMahoroRawSudokuPeer(t *testing.T) {
 	cfg.Key, cfg.AEADMethod = mahoroKIPKey, method
 	cfg.DisableHTTPMask = os.Getenv("MAHORO_SUDOKU_LEGACY") == ""
 	cfg.ServerAddress, cfg.HTTPMaskPathRoot = mahoroLegacyHost, mahoroLegacyPath
-	cfg.PaddingMin, cfg.PaddingMax = 3, 7
+	cfg.PaddingRate = 0.07
 	cfg.EnablePureDownlink = os.Getenv("MAHORO_SUDOKU_PACKED") == ""
 	mode := os.Getenv("MAHORO_SUDOKU_TABLE")
 	var custom []string
