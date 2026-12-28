@@ -18,7 +18,7 @@ low-memory = []
 [dependencies]
 arc-swap = { version = "1.9", optional = true }
 base64.workspace = true
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 granit-parser = "3"
 indexmap = { version = "2", features = ["serde"] }
 lru.workspace = true

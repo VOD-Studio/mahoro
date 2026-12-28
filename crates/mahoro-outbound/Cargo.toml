@@ -37,7 +37,7 @@ chacha20 = { workspace = true, optional = true }
 # Keep both crates at Mihomo's EasyTier revision, with the local DNS and protoc patches.
 easytier-core = { path = "../../vendor/easytier-core", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
 easytier-proto = { path = "../../vendor/easytier-proto", default-features = false, optional = true }
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 futures-util = "0.3"
 getifs = { version = "0.8", optional = true }
 gotatun = { version = "=0.11.0", default-features = false, features = ["device", "ring"], optional = true }
