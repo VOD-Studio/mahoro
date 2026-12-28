@@ -26,7 +26,7 @@ use super::{
 };
 use crate::tuic::UdpRelayMode;
 use crate::tuic::types::{
-    Conn, Dialed, Frame, Handle, QuicStream, UdpAssociation, send_datagram, send_uni,
+    Connected, Dialed, Frame, Handle, QuicStream, UdpAssociation, send_datagram, send_uni,
 };
 
 #[derive(Clone, Debug)]
@@ -93,7 +93,7 @@ impl Client {
         F: Future<Output = io::Result<Dialed>>,
     {
         let conn = self.connection(dial).await?;
-        let stream = self.handle.open_tcp(&conn, || connect(target)).await?;
+        let stream = self.handle.open_tcp(conn, || connect(target)).await?;
         let mut stream = TcpStream {
             stream,
             response: Response::Pending {
@@ -117,7 +117,7 @@ impl Client {
     {
         let conn = self.connection(dial).await?;
         Ok(Association {
-            state: UdpAssociation::new(&self.handle, conn, rand::random::<u32>)?,
+            state: UdpAssociation::new(&self.handle, conn, rand::random::<u32>),
             options: self.options.clone(),
         })
     }
@@ -127,7 +127,7 @@ impl Client {
         self.handle.0.connected().await
     }
 
-    async fn connection<D, F>(&self, dial: &D) -> io::Result<Arc<Conn>>
+    async fn connection<D, F>(&self, dial: &D) -> io::Result<Connected<'_, u32>>
     where
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,

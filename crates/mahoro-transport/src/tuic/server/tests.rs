@@ -5,10 +5,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig, mihomo_quic_provider};
 use quinn_jls::rustls;
 use quinn_jls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use quinn_jls::{ClientConfig, Endpoint};
+use quinn_jls::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -19,7 +20,7 @@ use super::{Request, Server, ServerOptions, datagram_limits};
 use crate::shadowquic::CongestionOptions;
 use crate::socks5::SocksAddr;
 use crate::tuic::go_peer::{echo, pattern};
-use crate::tuic::types::Dialed;
+use crate::tuic::types::{Dialed, is_too_many_open_streams};
 use crate::tuic::{UdpRelayMode, v4, v5};
 
 const TEST_UUID_STR: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -77,6 +78,142 @@ async fn dial_local(client: &ClientConfig, server: SocketAddr) -> io::Result<Dia
         endpoint,
         connection,
     })
+}
+
+// Complete the real QUIC handshake before pausing time for the client's five-second releases.
+async fn client_pair(server: &Endpoint, client: &ClientConfig) -> (Dialed, Connection) {
+    let (dialed, peer) = tokio::join!(dial_local(client, server.local_addr().unwrap()), async {
+        server.accept().await.unwrap().await.unwrap()
+    });
+    (dialed.unwrap(), peer)
+}
+
+fn dial_once(dialed: Dialed) -> impl Fn() -> std::future::Ready<io::Result<Dialed>> {
+    let pending = std::cell::Cell::new(Some(dialed));
+    move || std::future::ready(Ok(pending.take().expect("unexpected redial")))
+}
+
+#[tokio::test]
+async fn v4_reconnect_ignores_old_releases_and_rolls_back_failed_opens() {
+    let (tls, config, _) = quic_configs();
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_bidi_streams(1_u32.into());
+    let mut server = ServerConfig::with_crypto(tls);
+    server.transport_config(Arc::new(transport));
+    let server = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let (first, _first_peer) = client_pair(&server, &config).await;
+    let (next, _next_peer) = client_pair(&server, &config).await;
+    let first_conn = first.connection.clone();
+    let next_conn = next.connection.clone();
+    let first = dial_once(first);
+    let next = dial_once(next);
+    let client = v4::client::Client::new(
+        Arc::new(v4::client::ClientOptions {
+            token: v4::token(TEST_TOKEN),
+            udp_relay_mode: UdpRelayMode::Native,
+            request_timeout: None,
+            max_udp_relay_packet_size: 1373,
+            fast_open: true,
+            max_open_streams: 3,
+        }),
+        false,
+    );
+    let target = v4::Address::from_target("echo.example", None, 443);
+    tokio::time::pause();
+    drop(client.open_tcp(&target, &first).await.unwrap());
+    first_conn.close(0_u32.into(), b"reconnect");
+    // v4 TCP discovers the loss on the next synchronous OpenStream.
+    assert!(client.open_tcp(&target, &first).await.is_err());
+    let stream = client.open_tcp(&target, &next).await.unwrap();
+    // The peer's single stream credit is exhausted, not the local reservation limit.
+    let error = client.open_tcp(&target, &next).await.err().unwrap();
+    assert!(!is_too_many_open_streams(&error));
+    assert_eq!(client.open_streams(), 1);
+    client.close().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(client.open_streams(), 1);
+    assert!(next_conn.close_reason().is_none());
+
+    drop(stream);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(client.open_streams(), 0);
+    assert!(next_conn.close_reason().is_some());
+}
+
+fn v5_udp_client() -> v5::client::Client {
+    v5::client::Client::new(
+        Arc::new(v5::client::ClientOptions {
+            uuid: Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes(),
+            password: TEST_PASSWORD.to_owned(),
+            udp_relay_mode: UdpRelayMode::Quic,
+            max_udp_relay_packet_size: v5::MAX_FRAG_SIZE,
+            max_open_streams: 3,
+        }),
+        true,
+    )
+}
+
+#[tokio::test]
+async fn v5_failed_dissociate_cannot_retire_a_new_connection_or_its_inputs() {
+    let (tls, config, _) = quic_configs();
+    let server = Endpoint::server(
+        ServerConfig::with_crypto(tls),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let (first, _first_peer) = client_pair(&server, &config).await;
+    let (next, _next_peer) = client_pair(&server, &config).await;
+    let first_conn = first.connection.clone();
+    let client = v5_udp_client();
+    tokio::time::pause();
+    let old = client.associate(&dial_once(first)).await.unwrap();
+    first_conn.close(0_u32.into(), b"reconnect");
+    let target = "192.0.2.1:53".parse().unwrap();
+    assert!(old.send_to(b"lost", target).await.is_err());
+    let live = client.associate(&dial_once(next)).await.unwrap();
+
+    // Both the failed command and the old receive loops see the first connection's error.
+    old.close().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(client.open_streams(), 1);
+    assert!(live.recv_from().now_or_never().is_none());
+    live.close().await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(client.open_streams(), 0);
+}
+
+#[tokio::test]
+async fn v5_cancelled_dissociate_releases_exactly_one_association() {
+    let (tls, mut config, _) = quic_configs();
+    let mut transport = TransportConfig::default();
+    // Allow OpenUniStream, but keep the Dissociate write pending.
+    transport.send_window(0);
+    config.transport_config(Arc::new(transport));
+    let server = Endpoint::server(
+        ServerConfig::with_crypto(tls),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let (dialed, _peer) = client_pair(&server, &config).await;
+    let dial = dial_once(dialed);
+    let client = v5_udp_client();
+    tokio::time::pause();
+    let cancelled = client.associate(&dial).await.unwrap();
+    let _live = client.associate(&dial).await.unwrap();
+    assert!(cancelled.close().now_or_never().is_none());
+    let error = cancelled.recv_from().now_or_never().unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    cancelled.close().await;
+    drop(cancelled);
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(client.open_streams(), 2);
+    let error = client.associate(&dial).await.err().unwrap();
+    assert!(is_too_many_open_streams(&error));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(client.open_streams(), 1);
+    let _replacement = client.associate(&dial).await.unwrap();
+    assert_eq!(client.open_streams(), 2);
 }
 
 #[tokio::test]

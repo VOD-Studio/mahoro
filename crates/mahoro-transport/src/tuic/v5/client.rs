@@ -18,7 +18,7 @@ use super::frag::{Defragger, send_native};
 use super::{Address, DecodeError, Packet, authenticate, connect};
 use crate::tuic::UdpRelayMode;
 pub use crate::tuic::types::QuicStream as TcpStream;
-use crate::tuic::types::{Conn, Dialed, Failure, Frame, Handle, UdpAssociation, send_uni};
+use crate::tuic::types::{Connected, Dialed, Failure, Frame, Handle, UdpAssociation, send_uni};
 
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
@@ -79,7 +79,7 @@ impl Client {
         F: Future<Output = io::Result<Dialed>>,
     {
         let conn = self.connection(dial).await?;
-        self.handle.open_tcp(&conn, || connect(target)).await
+        self.handle.open_tcp(conn, || connect(target)).await
     }
 
     /// Starts a UDP association with an unused random ID.
@@ -90,7 +90,7 @@ impl Client {
     {
         let conn = self.connection(dial).await?;
         Ok(Association {
-            state: UdpAssociation::new(&self.handle, conn, || rand::random_range(0..0xffff_u16))?,
+            state: UdpAssociation::new(&self.handle, conn, || rand::random_range(0..0xffff_u16)),
             options: self.options.clone(),
         })
     }
@@ -100,7 +100,7 @@ impl Client {
         self.handle.0.connected().await
     }
 
-    async fn connection<D, F>(&self, dial: &D) -> io::Result<Arc<Conn>>
+    async fn connection<D, F>(&self, dial: &D) -> io::Result<Connected<'_, u16>>
     where
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,

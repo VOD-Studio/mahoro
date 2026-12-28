@@ -60,10 +60,15 @@ pub fn is_too_many_open_streams(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<TooManyOpenStreams>())
 }
 
-pub(crate) struct Conn {
+pub(crate) struct Conn<K> {
     _endpoint: Endpoint,
     pub(crate) connection: Connection,
+    runtime: tokio::runtime::Handle,
+    inputs: Mutex<HashMap<K, mpsc::UnboundedSender<Vec<u8>>>>,
 }
+
+/// Keep the slot locked through reservation and any synchronous rollback, never through I/O.
+pub(super) type Connected<'a, K> = tokio::sync::MappedMutexGuard<'a, Arc<Conn<K>>>;
 
 /// Why an operation failed, keeping connection errors for the reconnect check.
 pub(crate) enum Failure {
@@ -170,14 +175,13 @@ impl AssocId for u32 {
     }
 }
 
-/// One client's connection state (`clientImpl`): the QUIC connection, the count of open streams
-/// and associations, and each association's input by ID.
+/// One client's connection state (`clientImpl`). Only the pool reads the count without
+/// holding `conn`; all mutations belong to the connection in that slot.
 pub(crate) struct Session<K: AssocId> {
     max_open_streams: i64,
-    conn: AsyncMutex<Option<Arc<Conn>>>,
+    conn: AsyncMutex<Option<Arc<Conn<K>>>>,
     open_streams: AtomicI64,
     closed: AtomicBool,
-    inputs: Mutex<HashMap<K, mpsc::UnboundedSender<Vec<u8>>>>,
     last_visited: Mutex<Instant>,
 }
 
@@ -188,7 +192,6 @@ impl<K: AssocId> Session<K> {
             conn: AsyncMutex::new(None),
             open_streams: AtomicI64::new(0),
             closed: AtomicBool::new(false),
-            inputs: Mutex::new(HashMap::new()),
             last_visited: Mutex::new(Instant::now()),
         }
     }
@@ -205,123 +208,92 @@ impl<K: AssocId> Session<K> {
         *lock(&self.last_visited) = at;
     }
 
-    /// `getQuicConn`: the current connection, or a new one whose background tasks `start`
-    /// launches. A new connection resets the stream count.
-    pub(crate) async fn connection<D, F>(
+    /// `getQuicConn`: reserve on the current connection, dialing and starting it if necessary.
+    pub(super) async fn connection<D, F>(
         &self,
         dial: &D,
-        start: impl FnOnce(&Arc<Conn>),
-    ) -> io::Result<Arc<Conn>>
+        start: impl FnOnce(&Arc<Conn<K>>),
+    ) -> io::Result<Connected<'_, K>>
     where
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
         let mut slot = self.conn.lock().await;
-        if let Some(conn) = slot.as_ref() {
-            return Ok(conn.clone());
+        if slot.is_none() {
+            let dialed = dial().await?;
+            let conn = Arc::new(Conn {
+                _endpoint: dialed.endpoint,
+                connection: dialed.connection,
+                runtime: tokio::runtime::Handle::current(),
+                inputs: Mutex::new(HashMap::new()),
+            });
+            start(&conn);
+            *slot = Some(conn);
         }
-        let dialed = dial().await?;
-        let conn = Arc::new(Conn {
-            _endpoint: dialed.endpoint,
-            connection: dialed.connection,
-        });
-        start(&conn);
-        *slot = Some(conn.clone());
-        self.open_streams.store(0, Ordering::SeqCst);
-        Ok(conn)
-    }
-
-    /// Counts a new stream or association, or refuses it at the limit.
-    pub(crate) fn reserve(&self) -> io::Result<()> {
-        if self.open_streams.fetch_add(1, Ordering::SeqCst) + 1 >= self.max_open_streams {
-            self.unreserve();
+        let count = self.open_streams() + 1;
+        if count >= self.max_open_streams {
             return Err(io::Error::other(TooManyOpenStreams));
         }
-        Ok(())
-    }
-
-    pub(crate) fn unreserve(&self) {
-        self.open_streams.fetch_sub(1, Ordering::SeqCst);
+        self.open_streams.store(count, Ordering::SeqCst);
+        Ok(tokio::sync::MutexGuard::map(slot, |slot| {
+            slot.as_mut().unwrap()
+        }))
     }
 
     /// `deferQuicConn`: any connection error replaces the connection.
-    pub(crate) async fn settle(&self, conn: &Arc<Conn>, failure: Failure) -> io::Error {
+    pub(crate) async fn settle(&self, conn: &Arc<Conn<K>>, failure: Failure) -> io::Error {
         if let Failure::Connection(error) = &failure {
-            self.force_close(Some(conn.clone()), &error.to_string())
-                .await;
+            let mut slot = self.conn.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, conn))
+            {
+                self.force_close(&mut slot, &error.to_string());
+            }
         }
         failure.into_io()
     }
 
-    pub(crate) async fn force_close(&self, target: Option<Arc<Conn>>, reason: &str) {
-        let mut slot = self.conn.lock().await;
-        let target = target.or_else(|| slot.clone());
-        if let Some(conn) = &target
-            && slot
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, conn))
-        {
-            *slot = None;
-        }
+    fn force_close(&self, slot: &mut Option<Arc<Conn<K>>>, reason: &str) {
+        let Some(conn) = slot.take() else { return };
+        self.open_streams.store(0, Ordering::SeqCst);
         // Closing an already closed quic-go connection changes nothing, so keep the peer's reason.
-        if let Some(conn) = target
-            && conn.connection.close_reason().is_none()
-        {
+        if conn.connection.close_reason().is_none() {
             conn.connection
                 .close(VarInt::from_u32(PROTOCOL_ERROR), reason.as_bytes());
         }
-        // Dropping the senders ends every association's reads, including newer ones.
-        lock(&self.inputs).clear();
+        lock(&conn.inputs).clear();
     }
 
     /// `Close`: closes now when idle, otherwise after the last stream is released.
     pub(crate) async fn close(&self) {
+        let mut slot = self.conn.lock().await;
         self.closed.store(true, Ordering::SeqCst);
-        if self.open_streams.load(Ordering::SeqCst) == 0 {
-            self.force_close(None, CLIENT_CLOSED).await;
+        if self.open_streams() == 0 {
+            self.force_close(&mut slot, CLIENT_CLOSED);
         }
     }
 
-    pub(crate) fn release(self: &Arc<Self>, conn: Arc<Conn>) {
+    fn release(self: &Arc<Self>, conn: Arc<Conn<K>>) {
         let session = self.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                tokio::time::sleep(RELEASE_DELAY).await;
-                if session.open_streams.fetch_sub(1, Ordering::SeqCst) == 1
-                    && session.closed.load(Ordering::SeqCst)
-                {
-                    session.force_close(Some(conn), CLIENT_CLOSED).await;
-                }
-            });
-        }
-    }
-
-    /// Adds an association's input under an unused ID drawn from `random`.
-    pub(crate) fn register(&self, random: impl Fn() -> K) -> (K, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let mut inputs = lock(&self.inputs);
-        loop {
-            let id = random();
-            if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(id) {
-                entry.insert(sender);
-                return (id, receiver);
+        let runtime = conn.runtime.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(RELEASE_DELAY).await;
+            let mut slot = session.conn.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &conn))
+                && session.open_streams.fetch_sub(1, Ordering::SeqCst) == 1
+                && session.closed.load(Ordering::SeqCst)
+            {
+                session.force_close(&mut slot, CLIENT_CLOSED);
             }
-        }
-    }
-
-    pub(crate) fn unregister(&self, id: K) {
-        lock(&self.inputs).remove(&id);
-    }
-
-    pub(crate) fn deliver(&self, id: K, bytes: Vec<u8>) {
-        if let Some(sender) = lock(&self.inputs).get(&id) {
-            let _ = sender.send(bytes);
-        }
+        });
     }
 
     pub(super) fn authenticate(
         self: &Arc<Self>,
-        conn: &Arc<Conn>,
+        conn: &Arc<Conn<K>>,
         command: impl FnOnce(&Connection) -> Result<Vec<u8>, Failure> + Send + 'static,
     ) {
         let session = self.clone();
@@ -337,25 +309,17 @@ impl<K: AssocId> Session<K> {
         });
     }
 
-    async fn dissociate(self: Arc<Self>, conn: Arc<Conn>, id: K) {
-        self.unregister(id);
-        if let Err(failure) = send_uni(&conn.connection, &id.dissociate()).await {
-            self.settle(&conn, failure).await;
-        }
-        self.release(conn);
-    }
-
     /// Native relay forwards the whole datagram, including bytes after the first packet.
     pub(super) async fn datagrams(
         self: Arc<Self>,
-        conn: Arc<Conn>,
+        conn: Arc<Conn<K>>,
         destination: impl Fn(&[u8]) -> Option<K>,
     ) {
         loop {
             match conn.connection.read_datagram().await {
                 Ok(message) => {
                     if let Some(id) = destination(&message) {
-                        self.deliver(id, message.to_vec());
+                        conn.deliver(id, message.to_vec());
                     }
                 }
                 Err(error) => {
@@ -369,7 +333,7 @@ impl<K: AssocId> Session<K> {
     /// QUIC relay re-encodes exactly one packet per stream, discarding trailing bytes.
     pub(super) async fn uni_streams(
         self: Arc<Self>,
-        conn: Arc<Conn>,
+        conn: Arc<Conn<K>>,
         decode: impl Fn(&[u8]) -> Frame<K> + Copy + Send + 'static,
     ) {
         loop {
@@ -387,7 +351,7 @@ impl<K: AssocId> Session<K> {
                 loop {
                     match decode(&buffer) {
                         Frame::Packet(id, bytes) => {
-                            session.deliver(id, bytes);
+                            conn.deliver(id, bytes);
                             break;
                         }
                         Frame::Invalid => break,
@@ -412,6 +376,27 @@ impl<K: AssocId> Session<K> {
     }
 }
 
+impl<K: AssocId> Conn<K> {
+    /// Adds an association's input under an unused ID drawn from `random`.
+    fn register(&self, random: impl Fn() -> K) -> (K, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut inputs = lock(&self.inputs);
+        loop {
+            let id = random();
+            if let std::collections::hash_map::Entry::Vacant(entry) = inputs.entry(id) {
+                entry.insert(sender);
+                return (id, receiver);
+            }
+        }
+    }
+
+    fn deliver(&self, id: K, bytes: Vec<u8>) {
+        if let Some(sender) = lock(&self.inputs).get(&id) {
+            let _ = sender.send(bytes);
+        }
+    }
+}
+
 pub(super) enum Frame<K> {
     Packet(K, Vec<u8>),
     Incomplete,
@@ -429,22 +414,24 @@ impl<K: AssocId> Handle<K> {
 
     pub(super) async fn open_tcp(
         self: &Arc<Self>,
-        conn: &Arc<Conn>,
+        slot: Connected<'_, K>,
         connect: impl FnOnce() -> Vec<u8>,
     ) -> io::Result<QuicStream> {
         let session = &self.0;
-        session.reserve()?;
+        let conn = Arc::clone(&slot);
         let (send, recv) = match open_bi_now(&conn.connection) {
             Ok(pair) => pair,
             Err(failure) => {
-                session.unreserve();
-                return Err(session.settle(conn, failure).await);
+                session.open_streams.fetch_sub(1, Ordering::SeqCst);
+                drop(slot);
+                return Err(session.settle(&conn, failure).await);
             }
         };
-        let mut stream = QuicStream::new(send, recv, conn, self);
+        drop(slot);
+        let mut stream = QuicStream::new(send, recv, &conn, self);
         if let Err(error) = stream.send.write_all(&connect()).await {
             drop(stream);
-            return Err(session.settle(conn, Failure::write(error)).await);
+            return Err(session.settle(&conn, Failure::write(error)).await);
         }
         Ok(stream)
     }
@@ -454,7 +441,10 @@ impl<K: AssocId> Drop for Handle<K> {
     fn drop(&mut self) {
         let session = self.0.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { session.force_close(None, CLIENT_CLOSED).await });
+            runtime.spawn(async move {
+                let mut slot = session.conn.lock().await;
+                session.force_close(&mut slot, CLIENT_CLOSED);
+            });
         }
     }
 }
@@ -462,7 +452,7 @@ impl<K: AssocId> Drop for Handle<K> {
 /// An association keeps the client alive, but its background cleanup must not.
 pub(super) struct UdpAssociation<K: AssocId, D = ()> {
     client: Arc<Handle<K>>,
-    pub(super) conn: Arc<Conn>,
+    pub(super) conn: Arc<Conn<K>>,
     pub(super) id: K,
     pub(super) input: AsyncMutex<Input<D>>,
     closed: AtomicBool,
@@ -507,17 +497,16 @@ impl<D> Input<D> {
 impl<K: AssocId, D> UdpAssociation<K, D> {
     pub(super) fn new(
         client: &Arc<Handle<K>>,
-        conn: Arc<Conn>,
+        slot: Connected<'_, K>,
         random: impl Fn() -> K,
-    ) -> io::Result<Self>
+    ) -> Self
     where
         D: Default,
     {
-        client.0.reserve()?;
-        let (id, receiver) = client.0.register(random);
-        Ok(Self {
+        let (id, receiver) = slot.register(random);
+        Self {
             client: client.clone(),
-            conn,
+            conn: Arc::clone(&slot),
             id,
             input: AsyncMutex::new(Input {
                 receiver,
@@ -525,7 +514,7 @@ impl<K: AssocId, D> UdpAssociation<K, D> {
                 defragger: D::default(),
             }),
             closed: AtomicBool::new(false),
-        })
+        }
     }
 
     pub(super) fn connection(&self) -> io::Result<&Connection> {
@@ -539,24 +528,49 @@ impl<K: AssocId, D> UdpAssociation<K, D> {
         self.client.0.settle(&self.conn, failure).await
     }
 
+    fn begin_close(&self) -> Option<Dissociate<K>> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        lock(&self.conn.inputs).remove(&self.id);
+        Some(Dissociate {
+            session: self.client.0.clone(),
+            conn: self.conn.clone(),
+        })
+    }
+
     pub(super) async fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            self.client
-                .0
-                .clone()
-                .dissociate(self.conn.clone(), self.id)
-                .await;
+        if let Some(command) = self.begin_close() {
+            command.send(self.id).await;
         }
     }
 }
 
 impl<K: AssocId, D> Drop for UdpAssociation<K, D> {
     fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(self.client.0.clone().dissociate(self.conn.clone(), self.id));
+        if let Some(command) = self.begin_close() {
+            self.conn.runtime.spawn(command.send(self.id));
         }
+    }
+}
+
+/// The first closer owns the release even if sending or settling the command is cancelled.
+struct Dissociate<K: AssocId> {
+    session: Arc<Session<K>>,
+    conn: Arc<Conn<K>>,
+}
+
+impl<K: AssocId> Dissociate<K> {
+    async fn send(self, id: K) {
+        if let Err(failure) = send_uni(&self.conn.connection, &id.dissociate()).await {
+            self.session.settle(&self.conn, failure).await;
+        }
+    }
+}
+
+impl<K: AssocId> Drop for Dissociate<K> {
+    fn drop(&mut self) {
+        self.session.release(self.conn.clone());
     }
 }
 
@@ -578,7 +592,7 @@ impl QuicStream {
     pub(crate) fn new<K: AssocId>(
         send: SendStream,
         recv: RecvStream,
-        conn: &Arc<Conn>,
+        conn: &Arc<Conn<K>>,
         client: &Arc<Handle<K>>,
     ) -> Self {
         let session = client.0.clone();
