@@ -121,6 +121,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn official_control_accepts_login_handoff_but_not_a_lookalike_domain() {
+        let login = Url::parse("https://login.tailscale.com/a/test").unwrap();
+        let (state, rx) = watch::channel(DeviceState::NeedsLogin(login.clone()));
+        let (browser, consent) = watch::channel(None);
+        let mut events = watch(
+            rx,
+            consent,
+            ts_control::DEFAULT_CONTROL_SERVER.clone(),
+            false,
+        );
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            TailscaleLogin::Authorize(login.into())
+        );
+        state.send_replace(DeviceState::Running);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            TailscaleLogin::Running
+        );
+        browser.send_replace(Some(
+            Url::parse("https://login.tailscale.com.example/consent").unwrap(),
+        ));
+        let err = events.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn neither_registration_nor_later_consent_can_redirect_to_another_origin() {
         let hostile = Url::parse("https://control.example.test/secret").unwrap();
         for initial in [true, false] {

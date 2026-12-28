@@ -219,15 +219,6 @@ opt-level = "s"
 strip = "symbols"
 
 [patch.crates-io]
-# tailscale/tailscale-rs 0.8.1 (b6775217)：接入每个节点的网络、授权状态和路由策略。
-tailscale = { path = "vendor/tailscale" }
-ts_control = { path = "vendor/ts-control" }
-ts_control_serde = { path = "vendor/ts-control-serde" }
-ts_derp = { path = "vendor/ts-derp" }
-ts_http_util = { path = "vendor/ts-http-util" }
-ts_netcheck = { path = "vendor/ts-netcheck" }
-ts_runtime = { path = "vendor/ts-runtime" }
-ts_tls_util = { path = "vendor/ts-tls-util" }
 # Keep TCP data packets within small IPv4 tunnel MTUs.
 tcpip = { path = "vendor/tcpip" }
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.

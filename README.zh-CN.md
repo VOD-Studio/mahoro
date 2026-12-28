@@ -195,6 +195,8 @@ cargo test --workspace --locked
 
 标准版默认包含用户态 TUN、FakeTCP、WireGuard、EasyTier、MASQUE 和 OpenVPN。精简版关闭默认特性。SSH、Tailscale、ZeroTier 等协议可通过 [Cargo 特性](crates/mahoro-cli/Cargo.toml) 选配，例如 `cargo build --release --locked -p mahoro-cli --features proto-ssh`。控制器在线升级会安装对应平台的发行包，自定义构建请从源码重新编译升级。
 
+`proto-tailscale` 使用[官方 Tailscale Rust SDK](https://github.com/tailscale/tailscale-rs)，由 Mahoro 接管网络拨号和登录。嵌入式客户端在 `mahoro-outbound` 上启用 `embed` 和 `proto-tailscale` 即可，无需在宿主工作区复制 Tailscale 补丁或设置实验环境变量。该出站可访问对端，不会向 Tailnet 开放本机端口，不支持要求启用 Tailnet Lock 的网络。
+
 [测试指南](tests/README.md)介绍了如何验证与 Mihomo 的互通性。[开发指南](AGENTS.md)列出了工作区结构和提交规范。
 
 ## 许可

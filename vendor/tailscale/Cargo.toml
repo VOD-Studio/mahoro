@@ -103,6 +103,7 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_control]
+path = "../ts-control"
 version = "0.8.1"
 
 [dependencies.ts_keys]
@@ -113,6 +114,7 @@ version = "0.8.1"
 features = ["tokio"]
 
 [dependencies.ts_runtime]
+path = "../ts-runtime"
 version = "=0.8.1"
 
 [dependencies.url]

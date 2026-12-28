@@ -111,12 +111,14 @@ version = "0.8.1"
 version = "0.8.1"
 
 [dependencies.ts_control]
+path = "../ts-control"
 version = "0.8.1"
 
 [dependencies.ts_dataplane]
 version = "0.8.1"
 
 [dependencies.ts_derp]
+path = "../ts-derp"
 version = "0.8.1"
 
 [dependencies.ts_disco_protocol]
@@ -132,6 +134,7 @@ version = "0.8.1"
 version = "0.8.1"
 
 [dependencies.ts_netcheck]
+path = "../ts-netcheck"
 version = "=0.8.1"
 
 [dependencies.ts_netmon]

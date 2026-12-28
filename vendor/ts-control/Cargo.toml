@@ -107,15 +107,18 @@ features = ["serde"]
 version = "0.8.1"
 
 [dependencies.ts_control_serde]
+path = "../ts-control-serde"
 version = "=0.8.1"
 
 [dependencies.ts_derp]
+path = "../ts-derp"
 version = "=0.8.1"
 
 [dependencies.ts_dynbitset]
 version = "0.8.1"
 
 [dependencies.ts_http_util]
+path = "../ts-http-util"
 version = "=0.8.1"
 
 [dependencies.ts_keys]
@@ -131,6 +134,7 @@ version = "0.8.1"
 version = "0.8.1"
 
 [dependencies.ts_tls_util]
+path = "../ts-tls-util"
 version = "=0.8.1"
 
 [dependencies.url]

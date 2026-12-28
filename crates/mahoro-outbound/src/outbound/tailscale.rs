@@ -37,7 +37,6 @@ mod underlay;
 
 use underlay::TailscaleUnderlay;
 
-const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_STATE_DIR: &str = "tailscale";
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,12 +123,11 @@ impl Profile {
             })
             .transpose()?;
         let raw_control_url = string("control-url")?;
-        let control_url = ts_control::parse_http_url(if raw_control_url.is_empty() {
-            DEFAULT_CONTROL_URL
+        let control_url = if raw_control_url.is_empty() {
+            ts_control::DEFAULT_CONTROL_SERVER.clone()
         } else {
-            &raw_control_url
-        })
-        .ok_or("invalid Tailscale control-url")?;
+            ts_control::parse_http_url(&raw_control_url).ok_or("invalid Tailscale control-url")?
+        };
         let hostname = {
             let value = string("hostname")?;
             (!value.is_empty()).then_some(value)

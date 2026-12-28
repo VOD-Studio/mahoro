@@ -87,6 +87,7 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_http_util]
+path = "../ts-http-util"
 version = "0.8.1"
 
 [dependencies.ts_keys]
@@ -96,6 +97,7 @@ version = "0.8.1"
 version = "0.8.1"
 
 [dependencies.ts_tls_util]
+path = "../ts-tls-util"
 version = "0.8.1"
 
 [dependencies.ts_transport]
@@ -135,6 +137,7 @@ features = [
 default-features = false
 
 [dev-dependencies.ts_control_serde]
+path = "../ts-control-serde"
 version = "0.8.1"
 
 [lints.clippy]

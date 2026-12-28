@@ -92,6 +92,7 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_tls_util]
+path = "../ts-tls-util"
 version = "0.8.1"
 
 [dependencies.url]

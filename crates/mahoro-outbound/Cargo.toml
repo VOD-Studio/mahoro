@@ -80,10 +80,12 @@ mahoro-zerotier-transport = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android"))'.dependencies]
 flate2 = { version = "1", optional = true }
-ts_control = { version = "=0.8.1", optional = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
-tailscale = { version = "=0.8.1", default-features = false, optional = true }
+# tailscale/tailscale-rs 0.8.1 (b6775217)。嵌入宿主不会继承本工作区的 [patch]，
+# SDK 内部有宿主网络和登录扩展的依赖也必须用相对路径。
+tailscale = { path = "../../vendor/tailscale", version = "=0.8.1", default-features = false, optional = true }
+ts_control = { path = "../../vendor/ts-control", version = "=0.8.1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["hostname"] }

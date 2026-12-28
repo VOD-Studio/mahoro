@@ -63,12 +63,15 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_control]
+path = "../ts-control"
 version = "0.8.1"
 
 [dependencies.ts_derp]
+path = "../ts-derp"
 version = "0.8.1"
 
 [dependencies.ts_http_util]
+path = "../ts-http-util"
 version = "0.8.1"
 
 [dev-dependencies.reqwest]
@@ -81,6 +84,7 @@ version = "1"
 version = "0.2"
 
 [dev-dependencies.ts_control_serde]
+path = "../ts-control-serde"
 version = "0.8.1"
 
 [dev-dependencies.ts_test_util]
