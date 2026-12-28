@@ -201,15 +201,24 @@ def soak(load, process, counter, args, row):
     start = time.monotonic()
     samples = row["soak"] = []
     for _ in range(args.soak_cycles):
+        scans = load.socket_scan_ns
         level = grow(load, process, counter, args, row, args.levels[0])
+        cycle = {"setup": level["setup"], "loaded": level["retained"], "post_reload_exchange": []}
+        if "poll" in level:
+            cycle["poll"] = level["poll"]
         for load.http in (True, False):
             load.reload(process)
-            load.refresh()
+            cycle["post_reload_exchange"].append(measure_phase(process.pid, counter, load.refresh))
         load.drain(process, row["mode"] == "headless")
         time.sleep(args.recovery_ms / 1000)
         load.verify_sockets(process)
-        samples.append({"elapsed_s": time.monotonic() - start, "loaded": level["retained"],
-                        "recovered": sample(process.pid, counter)})
+        # /proc/net/tcp includes TIME_WAIT entries from previous cycles. Do
+        # not attribute the generator's growing table scans to the daemon.
+        if not counter:
+            cycle["socket_scan_ms"] = (load.socket_scan_ns - scans) / 1e6
+        cycle["recovered"] = sample(process.pid, counter)
+        cycle["elapsed_s"] = time.monotonic() - start
+        samples.append(cycle)
 
 
 def run(binary, library, args, row):

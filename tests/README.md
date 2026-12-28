@@ -293,10 +293,66 @@ it after `--idle-ms`. For a sustained test, add `--modes poll --workloads mixed
 --levels 64 256 1024 --soak-cycles 120 --rounds 1`. After the normal load
 and recovery, each cycle opens 64 flows, polls the Controller, adds and
 removes a listener across two reloads, verifies forwarding, then drains.
-`soak` records elapsed time, loaded and recovered samples in the same process.
+`soak` records connection setup, polling, the first verified exchange after
+each reload, and loaded and recovered samples in the same process.
+`socket_scan_ms` counts the generator's `/proc` socket scans, including time
+spent on kernel TIME_WAIT rows. Elapsed cycle time also includes settling
+and readiness waits; use the individual phases for latency comparisons.
 `soak_delta_*` is last minus first recovered sample, not a leak diagnosis.
 Peak counters are process lifetime high-water marks. Compare RSS without
 instrumentation and use a separate `--allocations` run for the glibc counters.
+
+For retained state under changing inputs, use the same isolated namespace:
+
+```sh
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/benchmark-retention.py --baseline "$BASE" --build "$CAND" \
+  --windows 12 --rounds 2 --json-out target/bench/retention.json
+```
+
+Repeat with `--allocations` and a separate output path. `history` sends
+distinct URL probes with an intentional zero timeout and measures the full
+`GET /proxies/DIRECT` response, including JSON decoding. Per proxy, `extra`
+keeps the 64 most recently tested URLs within 64 KiB of URL text (16 and
+16 KiB with `--profile low-memory`), with ten samples per URL. Oversized
+URLs still update overall delay and group health. `restls` rotates listener
+scripts, passwords and ports. `dns` queries distinct hostnames through
+HTTP redirects to fresh loopback addresses, with a 32-entry answer cache.
+The fixture uses one thread per open upstream socket; start with the default
+192 redirects when comparing a baseline that never evicts idle sockets.
+`traffic` holds an unchanged 50:50 TCP/UDP
+working set, checks every echo, flow ID and byte count, then verifies drain.
+Use `--scenarios traffic --passes 256` to extend the run. Exchange rates
+measure sequential round trips, not bandwidth. Compare equal windows after
+warm-up and inspect the complete series, not only peak RSS.
+
+[Linux retention measurements](../docs/benchmarks/retention-linux.csv)
+use glibc 2.44, rustc 1.100.1 and the default features. Each row is one
+quarter of a run. `count`, `elapsed_s` and `history_keys` are end-of-quarter
+values; other measurements are medians of window values, not percentiles
+of concatenated samples. Blank means not measured. The `heap` pass reports
+live usable bytes from intercepted glibc calls, not resident memory.
+
+- The debug comparison (`d74f0cee1b` versus `41d43abb34`) used 12 windows,
+  `--probes 160 --reloads 20 --redirects 16`, two timing rounds in opposite
+  orders and one heap round. `dns-stress` used `--windows 32 --redirects 64`
+  on the candidate only. Do not compare these latencies with release builds.
+- Release `traffic` used `--flows 64 --windows 64 --passes 256`;
+  `release-inputs-heap` used 24 windows of 160 probes, 20 reloads and 32
+  redirects in separate daemons. Release `churn` used the live-session
+  command with `--levels 32 128 512 --modes poll --workloads mixed --polls 1
+  --idle-ms 5 --recovery-ms 10 --soak-cycles 400`. Memory and FD samples
+  for churn are **after** drain. The four median FD counts were 45, including
+  32 descriptors for the 16 cached splice pipes.
+- Setup and polling slowed in the last quarter of that churn run, including
+  the generator's own CPU time. `churn-pair` compares two simultaneous
+  release daemons over 80 batches of 32 mixed flows and three polls. Alternate
+  which daemon goes first. After both setups and polls, reload one daemon
+  ten times with a verified exchange after each, then check and drain both.
+  `count` is cumulative reloads on that side. Ratios are medians of matched
+  reload/control times, not ratios of medians. The final setup ratio was
+  1.01 and the poll ratio 0.98. This control did not reproduce a progressive
+  penalty from reloads; it does not rule out occasional latency spikes.
 
 `python3 -B tests/parity/controller-tracking.py --build "$CANDIDATE"`
 exercises both Controller transitions and rejected reloads. With no bound

@@ -86,6 +86,7 @@ class Workload:
         self.mixed, self.target, ctl = free_ports(3)
         self.ctl = None if headless else ctl
         self.controller_inode = None
+        self.socket_scan_ns = 0
         self.http = False
         self.flows = {}
         self.exchanges = 0
@@ -126,7 +127,9 @@ class Workload:
         while True:
             if process.poll() is not None:
                 raise RuntimeError(f"daemon exited with code {process.returncode}")
+            start = time.perf_counter_ns()
             actual, inode = daemon_sockets(process.pid, self.mixed, self.target, self.ctl)
+            self.socket_scan_ns += time.perf_counter_ns() - start
             if actual == expected and (retired_controller is None or inode != retired_controller):
                 self.controller_inode = inode
                 return {"tcp": sum(n for (k, _), n in actual.items() if k == "tcp-in"),
