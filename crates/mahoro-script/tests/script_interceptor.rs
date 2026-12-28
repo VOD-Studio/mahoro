@@ -18,13 +18,16 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mahoro_mitm::http_engine::{ConnectionContext, HttpEngine};
-use mahoro_mitm::interceptor::{BoxBody, Interceptor, InterceptorChain, full_body};
+use mahoro_mitm::interceptor::{
+    BoxBody, Interceptor, InterceptorChain, RequestAction, RequestAnnotations, RequestContext,
+    ResponseAction, full_body,
+};
 use mahoro_mitm::upstream::{
     BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
 use mahoro_mitm::{BoxFuture, MitmError};
-use mahoro_script::interceptor::{HttpScriptSpec, ScriptInterceptor};
-use mahoro_script::{QuickJsRuntime, ScriptHostServices, ScriptRuntimeConfig};
+use mahoro_script::interceptor::{HttpScriptSpec, ScriptInterceptor, ScriptKind, ScriptTelemetry};
+use mahoro_script::{QuickJsRuntime, ScriptError, ScriptHostServices, ScriptRuntimeConfig};
 use tokio::io::duplex;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -717,4 +720,165 @@ async fn response_script_body_mutation_composes_with_later_header_body_scripts_a
         1
     );
     origin_task.abort();
+}
+
+fn script_request(marker: &str) -> (RequestContext, Request<()>) {
+    let req = Request::builder()
+        .uri("/a")
+        .header(HOST, "app.js.test")
+        .header("x-marker", marker)
+        .body(())
+        .unwrap();
+    let ctx = RequestContext {
+        connection_id: 0,
+        request_id: 1,
+        client_addr: None,
+        host: "app.js.test".to_owned(),
+        dst_ip: None,
+        port: 80,
+        is_tls: false,
+        sni: None,
+        method: req.method().clone(),
+        original_url: "http://app.js.test/a".to_owned(),
+        started_at: std::time::Instant::now(),
+        annotations: RequestAnnotations::new(),
+    };
+    ctx.annotations.set_original_uri(req.uri().clone());
+    (ctx, req)
+}
+
+#[tokio::test]
+async fn restoring_original_url_excludes_intermediate_response_rules_and_scripts() {
+    use mahoro_mitm::rewrite::{HeaderOp, RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec};
+
+    let runtime = Arc::new(QuickJsRuntime::new(
+        ScriptRuntimeConfig::default(),
+        ScriptHostServices::default(),
+    ));
+    for requires_body in [false, true] {
+        let forward = HttpScriptSpec::http_request("forward", "/a$", "$done({url:'/b'});");
+        let mut restore = HttpScriptSpec::http_request("restore", "/b$", "$done({url:'/a'});");
+        restore.requires_body = requires_body;
+        let stale = HttpScriptSpec::http_response("stale", "/b$", "$done({status:418});");
+        let original = HttpScriptSpec::http_response(
+            "original",
+            "/a$",
+            "const h = $response.headers; h['x-url'] = $request.url; $done({headers:h});",
+        );
+        let scripts =
+            ScriptInterceptor::new(runtime.clone(), vec![forward, restore, stale, original])
+                .unwrap();
+        let rewrite = RewriteRuleSpec::new(
+            "/b$",
+            RewriteActionSpec::ResponseHeader(HeaderOp::Set {
+                name: "x-stale".to_owned(),
+                value: "yes".to_owned(),
+            }),
+        );
+        let chain = InterceptorChain::new()
+            .with_interceptor(Arc::new(RewriteInterceptor::new(vec![rewrite]).unwrap()))
+            .with_interceptor(Arc::new(scripts));
+        let (ctx, mut req) = script_request("round-trip");
+        let action = chain.on_request(&ctx, &mut req).await;
+        if requires_body {
+            assert!(matches!(action, RequestAction::BufferBody { .. }));
+            let mut body = Bytes::from_static(b"payload");
+            chain.on_request_body(&ctx, &mut req, &mut body).await;
+        } else {
+            assert!(matches!(action, RequestAction::Continue));
+        }
+        assert_eq!(ctx.annotations.rule_tags(), ["forward", "restore"]);
+        assert_eq!(req.uri(), "/a");
+        assert!(!ctx.annotations.is_uri_rewritten(req.uri()));
+
+        let mut resp = Response::new(());
+        chain.on_response(&ctx, &mut resp).await;
+        assert!(!resp.headers().contains_key("x-stale"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-url"], "http://app.js.test/a");
+    }
+}
+
+#[tokio::test]
+async fn skipped_response_body_releases_only_its_own_script_request() {
+    let runtime = Arc::new(QuickJsRuntime::new(
+        ScriptRuntimeConfig::default(),
+        ScriptHostServices::default(),
+    ));
+    let replace = HttpScriptSpec::http_request("replace", "/a$", "$done({body:'payload'});");
+    let mut echo = HttpScriptSpec::http_response(
+        "echo",
+        "/a$",
+        "$done({body:$request.headers['x-marker'] || 'missing'});",
+    );
+    echo.requires_body = true;
+    echo.max_size = 4;
+    let scripts = ScriptInterceptor::new(runtime, vec![replace, echo]).unwrap();
+    let (first, mut req) = script_request("first");
+    scripts.on_request(&first, &mut req).await;
+    let mut resp = Response::new(());
+    assert!(matches!(
+        scripts.on_response(&first, &mut resp).await,
+        ResponseAction::BufferBody { max_bytes: 4 }
+    ));
+
+    // Independent contexts can reuse numeric IDs (e.g. concurrent replays).
+    let (second, mut req) = script_request("second");
+    let RequestAction::ReplaceBody { body, .. } = scripts.on_request(&second, &mut req).await
+    else {
+        panic!("expected a replacement request body");
+    };
+    let mut oversized = Response::builder()
+        .header(CONTENT_LENGTH, "8")
+        .body(())
+        .unwrap();
+    assert!(matches!(
+        scripts.on_response(&second, &mut oversized).await,
+        ResponseAction::BufferBody { max_bytes: 4 }
+    ));
+    // The engine streams an oversized response without calling on_response_body.
+    drop(second);
+    assert!(body.is_unique(), "script input retained after request end");
+
+    let mut bytes = Bytes::from_static(b"ok");
+    scripts
+        .on_response_body(&first, &mut resp, &mut bytes)
+        .await;
+    assert_eq!(bytes, "first");
+}
+
+#[test]
+fn telemetry_snapshots_publish_counts_and_details_together() {
+    let telemetry = ScriptTelemetry::new(
+        "counter".to_owned(),
+        ScriptKind::HttpResponse,
+        "inline".to_owned(),
+        None,
+        true,
+    );
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let error = ScriptError::Runtime("failure".to_owned());
+            start.wait();
+            for run in 1..=1024 {
+                telemetry.record_error(f64::from(run), &error);
+            }
+        });
+        start.wait();
+        for _ in 0..1024 {
+            let snapshot = telemetry.snapshot();
+            assert_eq!(snapshot.error_count, snapshot.run_count);
+            assert_eq!(
+                snapshot.last_duration_ms,
+                (snapshot.run_count != 0).then_some(snapshot.run_count as f64)
+            );
+            assert_eq!(snapshot.last_error.is_some(), snapshot.run_count != 0);
+        }
+    });
+    telemetry.record_success(0.5, &[]);
+    let snapshot = telemetry.snapshot();
+    assert_eq!((snapshot.run_count, snapshot.error_count), (1025, 1024));
+    assert_eq!(snapshot.last_duration_ms, Some(0.5));
+    assert!(snapshot.last_error.is_none());
 }

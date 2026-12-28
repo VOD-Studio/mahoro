@@ -70,6 +70,7 @@ struct RequestAnnotationState {
     connect_ms: Option<f64>,
     tls_ms: Option<f64>,
     attributes: BTreeMap<String, String>,
+    extensions: http::Extensions,
     rewrite_notes: Vec<RewriteTraceNote>,
     script_notes: Vec<ScriptTraceNote>,
 }
@@ -223,6 +224,26 @@ impl RequestAnnotations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.attributes.get(key).cloned()
+    }
+
+    /// Stores interceptor state for the lifetime of this request, replacing any value of
+    /// the same type. Unlike string attributes, extensions are not included in debug output.
+    pub fn set_extension<T: Clone + Send + Sync + 'static>(&self, value: T) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.extensions.insert(value);
+    }
+
+    /// Returns a snapshot of the request-local state stored for `T`.
+    #[must_use]
+    pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.extensions.get::<T>().cloned()
     }
 
     /// Associates a capture entry ID with this request.

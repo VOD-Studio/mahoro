@@ -2,9 +2,9 @@
 //! into [`mahoro_mitm::interceptor::InterceptorChain`] with pre-dial short-circuiting,
 //! streaming-by-default pass-through, `binary-body-mode`, and fail-open error isolation.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,6 @@ use crate::{
 pub const DEFAULT_SCRIPT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 /// Maximum number of recent console log entries retained per script for controller inspection.
 pub const DEFAULT_SCRIPT_RECENT_LOGS: usize = 64;
-const MAX_INFLIGHT_REQUEST_CACHE: usize = 4096;
 
 /// Script trigger kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -79,13 +78,13 @@ pub struct ScriptTelemetry {
     pub source: String,
     pub module: Option<String>,
     pub enabled: AtomicBool,
-    run_count: AtomicU64,
-    error_count: AtomicU64,
     details: Mutex<TelemetryDetails>,
 }
 
 #[derive(Debug, Default)]
 struct TelemetryDetails {
+    run_count: u64,
+    error_count: u64,
     last_run_at_unix_ms: Option<i64>,
     last_duration_ms: Option<f64>,
     last_error: Option<String>,
@@ -108,8 +107,6 @@ impl ScriptTelemetry {
             source,
             module,
             enabled: AtomicBool::new(enabled),
-            run_count: AtomicU64::new(0),
-            error_count: AtomicU64::new(0),
             details: Mutex::new(TelemetryDetails::default()),
         }
     }
@@ -127,29 +124,27 @@ impl ScriptTelemetry {
 
     /// Records a successful execution with its duration and console logs.
     pub fn record_success(&self, duration_ms: f64, logs: &[ConsoleEntry]) {
-        self.run_count.fetch_add(1, Ordering::Relaxed);
-        let mut details = self
-            .details
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        details.last_run_at_unix_ms = Some(current_unix_ms());
-        details.last_duration_ms = Some(duration_ms);
-        details.last_error = None;
-        push_recent_logs(&mut details.recent_logs, logs);
+        self.record_run(duration_ms, logs, None);
     }
 
     /// Records a failed execution (timeout, OOM, or JS exception) with captured logs.
     pub fn record_error(&self, duration_ms: f64, error: &ScriptError) {
-        self.run_count.fetch_add(1, Ordering::Relaxed);
-        self.error_count.fetch_add(1, Ordering::Relaxed);
+        self.record_run(duration_ms, error.logs(), Some(error.to_string()));
+    }
+
+    fn record_run(&self, duration_ms: f64, logs: &[ConsoleEntry], error: Option<String>) {
         let mut details = self
             .details
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        details.run_count = details.run_count.saturating_add(1);
+        if error.is_some() {
+            details.error_count = details.error_count.saturating_add(1);
+        }
         details.last_run_at_unix_ms = Some(current_unix_ms());
         details.last_duration_ms = Some(duration_ms);
-        details.last_error = Some(error.to_string());
-        push_recent_logs(&mut details.recent_logs, error.logs());
+        details.last_error = error;
+        push_recent_logs(&mut details.recent_logs, logs);
     }
 
     /// Produces a serializable [`ScriptMetricsSnapshot`].
@@ -165,8 +160,8 @@ impl ScriptTelemetry {
             source: self.source.clone(),
             module: self.module.clone(),
             enabled: self.is_enabled(),
-            run_count: self.run_count.load(Ordering::Relaxed),
-            error_count: self.error_count.load(Ordering::Relaxed),
+            run_count: details.run_count,
+            error_count: details.error_count,
             last_run_at_unix_ms: details.last_run_at_unix_ms,
             last_duration_ms: details.last_duration_ms,
             last_error: details.last_error.clone(),
@@ -257,9 +252,7 @@ pub struct ScriptInterceptor {
     runtime: Arc<dyn ScriptRuntime>,
     scripts: Vec<CompiledHttpScript>,
     on_error: Option<ScriptErrorCallback>,
-    /// Preserves `$request` head metadata between `on_request` and `on_response*` hooks
-    /// so `http-response` scripts observe the matching `$request` object.
-    request_cache: Mutex<HashMap<(u64, u64), ScriptRequestInput>>,
+    has_response_scripts: bool,
 }
 
 impl fmt::Debug for ScriptInterceptor {
@@ -315,9 +308,11 @@ impl ScriptInterceptor {
         }
         Ok(Self {
             runtime,
+            has_response_scripts: scripts
+                .iter()
+                .any(|s| s.spec.kind == ScriptKind::HttpResponse),
             scripts,
             on_error: None,
-            request_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -348,49 +343,6 @@ impl ScriptInterceptor {
         let script = self.scripts.iter().find(|s| s.spec.name == name)?;
         script.telemetry.set_enabled(enabled);
         Some(script.telemetry.snapshot())
-    }
-
-    /// Returns `true` if any `http-response` scripts are registered.
-    fn has_response_scripts(&self) -> bool {
-        self.scripts
-            .iter()
-            .any(|s| s.spec.kind == ScriptKind::HttpResponse)
-    }
-
-    fn cache_request(&self, ctx: &RequestContext, req_input: ScriptRequestInput) {
-        if !self.has_response_scripts() {
-            return;
-        }
-        let mut cache = self
-            .request_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= MAX_INFLIGHT_REQUEST_CACHE {
-            cache.clear();
-        }
-        cache.insert((ctx.connection_id, ctx.request_id), req_input);
-    }
-
-    fn take_or_build_request(&self, ctx: &RequestContext, remove: bool) -> ScriptRequestInput {
-        let mut cache = self
-            .request_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (ctx.connection_id, ctx.request_id);
-        let found = if remove {
-            cache.remove(&key)
-        } else {
-            cache.get(&key).cloned()
-        };
-        found.unwrap_or_else(|| ScriptRequestInput {
-            url: ctx
-                .annotations
-                .attribute(EFFECTIVE_URL_ATTR)
-                .unwrap_or_else(|| ctx.original_url.clone()),
-            method: ctx.method.as_str().to_owned(),
-            headers: BTreeMap::new(),
-            body: None,
-        })
     }
 
     async fn run_compiled(
@@ -481,7 +433,7 @@ impl Interceptor for ScriptInterceptor {
 
                 let inv = build_invocation(
                     &script.spec,
-                    Some(request_to_input(&current_url, req, None)),
+                    Some(request_to_input(current_url.clone(), req, None)),
                     None,
                 );
                 let Some(done) = self.run_compiled(ctx, script, inv).await else {
@@ -497,32 +449,30 @@ impl Interceptor for ScriptInterceptor {
                         return RequestAction::ShortCircuit(build_short_circuit_response(sc));
                     }
                     ScriptDone::Mutate(mutation) => {
-                        apply_request_mutation(ctx, req, &mutation);
+                        apply_request_mutation(ctx, req, &mutation, &mut current_url);
                         if let Some(new_body) = mutation.body {
                             replaced_body = Some(new_body.into_bytes());
-                        }
-                        current_url = current_request_url(ctx, req);
-                        if current_url != ctx.original_url {
-                            ctx.annotations
-                                .set_attribute(EFFECTIVE_URL_ATTR, current_url.clone());
                         }
                         ctx.annotations.record_rule_tag(&script.spec.name);
                     }
                 }
             }
 
+            // The engine can skip body hooks on overflow or decode failure, or abort before
+            // a response arrives. Keep `$request` owned by this request on every exit path.
+            if self.has_response_scripts {
+                ctx.annotations.set_extension(request_to_input(
+                    current_url,
+                    req,
+                    replaced_body.clone().map(ScriptBody::Bytes),
+                ));
+            }
             if let Some(body) = replaced_body {
-                self.cache_request(
-                    ctx,
-                    request_to_input(&current_url, req, Some(ScriptBody::Bytes(body.clone()))),
-                );
                 return RequestAction::ReplaceBody {
                     body,
                     run_body_hooks: max_buffer.is_some(),
                 };
             }
-
-            self.cache_request(ctx, request_to_input(&current_url, req, None));
 
             match max_buffer {
                 Some(max_bytes) => RequestAction::BufferBody { max_bytes },
@@ -562,7 +512,11 @@ impl Interceptor for ScriptInterceptor {
                 };
                 let inv = build_invocation(
                     &script.spec,
-                    Some(request_to_input(&current_url, req, Some(script_body))),
+                    Some(request_to_input(
+                        current_url.clone(),
+                        req,
+                        Some(script_body),
+                    )),
                     None,
                 );
                 let Some(done) = self.run_compiled(ctx, script, inv).await else {
@@ -577,12 +531,7 @@ impl Interceptor for ScriptInterceptor {
                         return RequestBodyAction::ShortCircuit(build_short_circuit_response(sc));
                     }
                     ScriptDone::Mutate(mutation) => {
-                        apply_request_mutation(ctx, req, &mutation);
-                        current_url = current_request_url(ctx, req);
-                        if current_url != ctx.original_url {
-                            ctx.annotations
-                                .set_attribute(EFFECTIVE_URL_ATTR, current_url.clone());
-                        }
+                        apply_request_mutation(ctx, req, &mutation, &mut current_url);
                         if let Some(new_body) = mutation.body {
                             *body = new_body.into_bytes();
                             mutated = true;
@@ -592,7 +541,10 @@ impl Interceptor for ScriptInterceptor {
                 }
             }
 
-            self.cache_request(ctx, request_to_input(&current_url, req, None));
+            if self.has_response_scripts {
+                ctx.annotations
+                    .set_extension(request_to_input(current_url, req, None));
+            }
 
             if mutated {
                 RequestBodyAction::Mutated
@@ -608,23 +560,13 @@ impl Interceptor for ScriptInterceptor {
         resp: &'a mut http::Response<()>,
     ) -> BoxFuture<'a, ResponseAction> {
         Box::pin(async move {
-            if self.scripts.is_empty() {
+            if !self.has_response_scripts {
                 return ResponseAction::Continue;
             }
 
             let effective_url = ctx.annotations.attribute(EFFECTIVE_URL_ATTR);
             let mut max_buffer: Option<usize> = None;
             let mut replaced_body: Option<Bytes> = None;
-
-            // Check upfront whether any `requires_body` response script will need cached `$request`.
-            let needs_body_script = self.scripts.iter().any(|s| {
-                s.spec.kind == ScriptKind::HttpResponse
-                    && s.spec.requires_body
-                    && s.telemetry.is_enabled()
-                    && matches_response_url(&s.url_regex, ctx, effective_url.as_deref())
-            });
-
-            let req_input = self.take_or_build_request(ctx, !needs_body_script);
 
             for script in &self.scripts {
                 if script.spec.kind != ScriptKind::HttpResponse
@@ -644,7 +586,7 @@ impl Interceptor for ScriptInterceptor {
 
                 let inv = build_invocation(
                     &script.spec,
-                    Some(req_input.clone()),
+                    Some(request_for_response(ctx, effective_url.as_deref())),
                     Some(response_to_input(resp, None)),
                 );
                 let Some(done) = self.run_compiled(ctx, script, inv).await else {
@@ -688,12 +630,11 @@ impl Interceptor for ScriptInterceptor {
         body: &'a mut Bytes,
     ) -> BoxFuture<'a, ResponseBodyAction> {
         Box::pin(async move {
-            if self.scripts.is_empty() {
+            if !self.has_response_scripts {
                 return ResponseBodyAction::Continue;
             }
 
             let effective_url = ctx.annotations.attribute(EFFECTIVE_URL_ATTR);
-            let req_input = self.take_or_build_request(ctx, true);
             let mut mutated = false;
 
             for script in &self.scripts {
@@ -713,7 +654,7 @@ impl Interceptor for ScriptInterceptor {
                 };
                 let inv = build_invocation(
                     &script.spec,
-                    Some(req_input.clone()),
+                    Some(request_for_response(ctx, effective_url.as_deref())),
                     Some(response_to_input(resp, Some(script_body))),
                 );
                 let Some(done) = self.run_compiled(ctx, script, inv).await else {
@@ -786,13 +727,24 @@ fn headers_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
     map
 }
 
+fn request_for_response(ctx: &RequestContext, effective_url: Option<&str>) -> ScriptRequestInput {
+    ctx.annotations
+        .extension()
+        .unwrap_or_else(|| ScriptRequestInput {
+            url: effective_url.unwrap_or(&ctx.original_url).to_owned(),
+            method: ctx.method.as_str().to_owned(),
+            headers: BTreeMap::new(),
+            body: None,
+        })
+}
+
 fn request_to_input(
-    url: &str,
+    url: String,
     req: &http::Request<()>,
     body: Option<ScriptBody>,
 ) -> ScriptRequestInput {
     ScriptRequestInput {
-        url: url.to_owned(),
+        url,
         method: req.method().as_str().to_owned(),
         headers: headers_to_btree(req.headers()),
         body,
@@ -830,6 +782,7 @@ fn apply_request_mutation(
     ctx: &RequestContext,
     req: &mut http::Request<()>,
     mutation: &ScriptMutation,
+    current_url: &mut String,
 ) {
     if let Some(new_url) = &mutation.url
         && let Some(uri) = parse_script_uri(new_url, req.uri())
@@ -844,6 +797,15 @@ fn apply_request_mutation(
             ctx.annotations.mark_host_header_overridden();
         }
         *req.headers_mut() = rebuilt;
+    }
+    if mutation.url.is_some() || mutation.headers.is_some() {
+        let updated = current_request_url(ctx, req);
+        // A later script can undo an earlier URL rewrite, including across body hooks.
+        if updated != *current_url {
+            ctx.annotations
+                .set_attribute(EFFECTIVE_URL_ATTR, updated.clone());
+            *current_url = updated;
+        }
     }
 }
 
