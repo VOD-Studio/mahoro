@@ -122,7 +122,8 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# Listener, provider and FFI supervision relies on unwinding individual failures.
+panic = "unwind"
 
 # Optimize data-plane code and the YAML scanner for throughput. Favor size
 # for handshake/setup code, and use the workspace default for cold paths.

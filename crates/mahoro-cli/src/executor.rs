@@ -678,16 +678,36 @@ impl Executor {
     }
 
     pub(crate) async fn run_geo_updater(&self, controller: &Controller) {
-        let interval = self.current().raw.geo_update_interval;
-        if interval <= 0 {
-            log_geo_updater_error(
-                controller,
-                format!("[GEO] Invalid update interval: {interval}"),
-            );
-            return;
+        let schedule = |live: &Arc<Live>| {
+            let raw = &live.running.raw;
+            raw.geo_auto_update.then_some(raw.geo_update_interval)
+        };
+        let mut configs = self.live.subscribe();
+        loop {
+            let current = schedule(&configs.borrow_and_update());
+            let changed = configs.wait_for(|live| schedule(live) != current);
+            match current {
+                Some(hours) if hours > 0 && i64::from(hours) <= i64::MAX / 3_600_000_000_000 => {
+                    let period = Duration::from_secs(hours as u64 * 3600);
+                    tokio::select! {
+                        biased;
+                        result = changed => if result.is_err() { return; },
+                        () = self.run_geo_schedule(controller, period) => return,
+                    }
+                }
+                _ => {
+                    if let Some(interval) = current {
+                        log_geo_updater_error(
+                            controller,
+                            format!("[GEO] Invalid update interval: {interval}"),
+                        );
+                    }
+                    if changed.await.is_err() {
+                        return;
+                    }
+                }
+            }
         }
-        self.run_geo_schedule(controller, Duration::from_secs(interval as u64 * 3600))
-            .await;
     }
 
     async fn run_geo_schedule(&self, controller: &Controller, period: Duration) {
@@ -698,35 +718,31 @@ impl Executor {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
-        let modified = match modified {
-            Ok(modified) => modified,
+        let stale = match modified {
+            Ok(modified) => SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age > period),
             Err(error) => {
                 log_geo_updater_error(
                     controller,
                     format!("[GEO] Get GEO database update time error: {error}"),
                 );
-                return;
+                false
             }
         };
-        if SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|age| age > period)
-            && let Err(error) = self.sync_geodata().await
-        {
-            log_geo_updater_error(
-                controller,
-                format!("[GEO] Failed to update GEO database: {error}"),
-            );
-            return;
+        // An unavailable origin on startup must not end the schedule. Subsequent
+        // attempts use the monotonic cadence, not the file's wall-clock time.
+        if !stale {
+            ticker.tick().await;
         }
         loop {
-            ticker.tick().await;
             if let Err(error) = self.sync_geodata().await {
                 log_geo_updater_error(
                     controller,
                     format!("[GEO] Failed to update GEO database: {error}"),
                 );
             }
+            ticker.tick().await;
         }
     }
 
@@ -1136,6 +1152,15 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_geo_data_refreshes_on_each_scheduled_tick() {
+        geo_refresh_after_outage(false).await;
+    }
+
+    #[tokio::test]
+    async fn stale_geo_data_recovers_after_the_initial_download_fails() {
+        geo_refresh_after_outage(true).await;
+    }
+
+    async fn geo_refresh_after_outage(stale: bool) {
         let home = tempfile::tempdir().unwrap();
         let database = home.path().join("GeoSite.dat");
         std::fs::write(
@@ -1147,7 +1172,11 @@ mod tests {
             .write(true)
             .open(&database)
             .unwrap()
-            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .set_modified(if stale {
+                SystemTime::UNIX_EPOCH
+            } else {
+                SystemTime::now() + Duration::from_secs(3600)
+            })
             .unwrap();
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = format!(
@@ -1195,8 +1224,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(first.duration_since(start) >= period);
-        assert!(second.duration_since(start) >= period * 2);
+        if !stale {
+            assert!(first.duration_since(start) >= period);
+        }
+        assert!(second.duration_since(start) >= if stale { period } else { period * 2 });
         tokio::time::timeout(Duration::from_secs(3), async {
             while !std::fs::read(&database).unwrap().ends_with(b"new.test") {
                 tokio::time::sleep(Duration::from_millis(5)).await;

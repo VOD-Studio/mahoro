@@ -685,11 +685,9 @@ async fn serve_controlled(
                 ticker_stats.tick();
             }
         });
-        if executor.current().raw.geo_auto_update {
-            let executor = executor.clone();
-            let controller = controller.clone();
-            background_tasks.spawn(async move { executor.run_geo_updater(&controller).await });
-        }
+        let geo_executor = executor.clone();
+        let geo_controller = controller.clone();
+        background_tasks.spawn(async move { geo_executor.run_geo_updater(&geo_controller).await });
         let ntp_executor = executor.clone();
         let ntp_controller = controller.clone();
         background_tasks.spawn(async move { ntp_executor.run_ntp(&ntp_controller).await });
@@ -700,6 +698,13 @@ async fn serve_controlled(
 
         loop {
             tokio::select! {
+                Some(result) = background_tasks.join_next() => {
+                    let message = match result {
+                        Err(error) => format!("daemon background task failed: {error}"),
+                        Ok(()) => "daemon background task exited unexpectedly".to_owned(),
+                    };
+                    controller.log(LogLevel::Error, message);
+                }
                 Some(executable) = restart_requests.recv() => break Ok(Some(executable)),
                 signal = signals.next() => match signal? {
                     DaemonSignal::Shutdown => break Ok(None),
