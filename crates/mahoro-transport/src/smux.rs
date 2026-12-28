@@ -299,7 +299,7 @@ struct FlowControl {
     peer: Arc<Mutex<PeerWindow>>,
     written: u32,
     consumed: u32,
-    since_update: u32,
+    until_update: u32,
     window: u32,
     updates: PollSender<WindowUpdate>,
 }
@@ -327,20 +327,20 @@ impl FlowControl {
 
     fn report_read(&mut self, cx: &mut Context<'_>, id: u32, count: u32) -> Poll<()> {
         let consumed = self.consumed.wrapping_add(count);
-        let since_update = self.since_update + count;
-        if self.consumed == 0 || since_update >= self.window / 2 {
+        // The cumulative wire count can wrap to zero on any update.
+        if count >= self.until_update {
             // Reserve space before exposing bytes to the application, so a canceled
             // read never releases credit for bytes it has yet to receive.
-            if consumed != 0 && ready!(self.updates.poll_reserve(cx)).is_ok() {
+            if ready!(self.updates.poll_reserve(cx)).is_ok() {
                 let _ = self.updates.send_item(WindowUpdate {
                     id,
                     consumed,
                     window: self.window,
                 });
             }
-            self.since_update = 0;
+            self.until_update = self.window / 2;
         } else {
-            self.since_update = since_update;
+            self.until_update -= count;
         }
         self.consumed = consumed;
         Poll::Ready(())
@@ -631,7 +631,7 @@ fn open_stream(
         peer: Arc::new(Mutex::new(PeerWindow::new())),
         written: 0,
         consumed: 0,
-        since_update: 0,
+        until_update: 0, // Advertise the stream window on the first read.
         window: options
             .receive_limit
             .map_or(DEFAULT_STREAM_BUFFER, |limit| limit.stream),

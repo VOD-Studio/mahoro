@@ -231,6 +231,63 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
+    use crate::smux::{ReceiveBufferLimit, Version};
+
+    #[tokio::test(start_paused = true)]
+    async fn v2_zero_consumed_update_reopens_a_full_window_after_wrap() {
+        let (io, mut peer) = tokio::io::duplex(128);
+        let options = SessionOptions {
+            version: Version::V2,
+            receive_limit: Some(ReceiveBufferLimit::new(8, 8).unwrap()),
+            ..SessionOptions::default()
+        };
+        let session = ClientSession::start_with_options(io, options);
+        let mut child = session.open_stream().await.unwrap();
+        let mut syn = [0; 8];
+        peer.read_exact(&mut syn).await.unwrap();
+
+        // Loop the child's frames back to it, one window short of 2^32 in both directions.
+        let flow = child.stream.as_mut().unwrap().flow.as_mut().unwrap();
+        let base = 0u32.wrapping_sub(8);
+        flow.written = base;
+        flow.consumed = base;
+        {
+            let mut window = flow.peer.lock().unwrap();
+            window.consumed = base;
+            window.size = 8;
+        }
+        let (mut reader, mut writer) = tokio::io::split(child);
+        writer.write_all(b"abcdefgh").await.unwrap();
+        let mut blocked = tokio::spawn(async move { writer.write_all(b"ijklmnop").await.unwrap() });
+        let tick = Duration::from_millis(1);
+        assert!(timeout(tick, &mut blocked).await.is_err());
+
+        let mut wire = [0; 16];
+        peer.read_exact(&mut wire).await.unwrap();
+        peer.write_all(&wire).await.unwrap();
+        let mut payload = [0; 8];
+        reader.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"abcdefgh");
+        timeout(tick, peer.read_exact(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire, [2, 4, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0]);
+        peer.write_all(&wire).await.unwrap();
+        timeout(tick, blocked).await.unwrap().unwrap();
+
+        // Zero isn't a fresh stream: another update is due only after half a window.
+        peer.read_exact(&mut wire).await.unwrap();
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'i');
+        assert!(timeout(tick, peer.read_u8()).await.is_err());
+        reader.read_exact(&mut payload[..3]).await.unwrap();
+        timeout(tick, peer.read_exact(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire, [2, 4, 8, 0, 3, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0]);
+    }
 
     #[tokio::test]
     async fn opens_odd_streams_and_releases_each_child_independently() {
