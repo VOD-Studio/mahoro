@@ -97,6 +97,80 @@ fn fifo_eviction_enforces_max_entries_and_max_memory_deterministically() {
 }
 
 #[test]
+fn concurrent_inserts_assign_ids_in_admission_order() {
+    use std::sync::mpsc;
+
+    // Truncating the excess frame releases its payload during preparation. Pause
+    // there so the other writer can insert and a reader can take a cursor.
+    struct Gate {
+        ready: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl AsRef<[u8]> for Gate {
+        fn as_ref(&self) -> &[u8] {
+            b"payload"
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            let _ = self.ready.send(());
+            let _ = self.resume.recv();
+        }
+    }
+
+    let store = CaptureStore::new(CaptureConfig {
+        max_ws_frames: 0,
+        ..CaptureConfig::default()
+    });
+    let mut events = store.subscribe();
+    let (first, second) = std::thread::scope(|scope| {
+        let (ready, paused) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut slow = make_entry("slow.test", "/", "GET", 200, vec![]);
+        slow.ws_frames.push(CapturedWsFrame {
+            direction: WsDirection::Send,
+            opcode: 1,
+            fin: true,
+            timestamp_unix_ms: 0,
+            payload: Bytes::from_owner(Gate { ready, resume }),
+            total_bytes: 7,
+            truncated: false,
+        });
+        let delayed = scope.spawn(|| store.insert(slow).unwrap());
+        paused.recv().unwrap();
+        let first = store
+            .insert(make_entry("fast.test", "/", "GET", 200, vec![]))
+            .unwrap();
+        assert_eq!(store.query(&CaptureFilter::default())[0].id, first);
+        release.send(()).unwrap();
+        (first, delayed.join().unwrap())
+    });
+
+    assert!(first < second);
+    assert_eq!(events.try_recv().unwrap().summary().id, first);
+    assert_eq!(events.try_recv().unwrap().summary().id, second);
+    let page = store.query(&CaptureFilter {
+        since_id: Some(first),
+        ..CaptureFilter::default()
+    });
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, second);
+    assert_eq!(store.get(first).unwrap().host, "fast.test");
+    assert!(
+        store.update_entry(second, CaptureUpdateKind::Updated, |entry| {
+            entry.id = first;
+            entry.response_status = Some(204);
+        })
+    );
+    assert_eq!(events.try_recv().unwrap().summary().id, second);
+    assert_eq!(store.get(second).unwrap().response_status, Some(204));
+    assert!(store.remove(first));
+    assert_eq!(store.get(second).unwrap().host, "slow.test");
+}
+
+#[test]
 fn storage_redaction_body_truncation_pause_resume_and_broadcast_events() {
     let store = CaptureStore::new(CaptureConfig {
         recording: true,

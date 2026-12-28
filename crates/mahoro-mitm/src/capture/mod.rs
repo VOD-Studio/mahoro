@@ -721,6 +721,7 @@ struct TrackedEntry {
 #[derive(Default)]
 struct StoreInner {
     entries: VecDeque<TrackedEntry>,
+    last_id: u64,
     memory_bytes: usize,
     max_memory: usize,
 }
@@ -731,7 +732,6 @@ pub struct CaptureStore {
     recording: AtomicBool,
     pressure_paused: AtomicBool,
     pressure_skips: AtomicU64,
-    next_id: AtomicU64,
     evicted_count: AtomicU64,
     inner: Mutex<StoreInner>,
     events_tx: broadcast::Sender<CaptureEvent>,
@@ -769,7 +769,6 @@ impl CaptureStore {
             recording: AtomicBool::new(recording),
             pressure_paused: AtomicBool::new(false),
             pressure_skips: AtomicU64::new(0),
-            next_id: AtomicU64::new(1),
             evicted_count: AtomicU64::new(0),
             inner: Mutex::new(StoreInner {
                 max_memory,
@@ -870,14 +869,12 @@ impl CaptureStore {
     }
 
     /// Inserts a new [`CaptureEntry`], returning its assigned monotonic `id` or `None`
-    /// if recording is paused or the store limits prevent storing it.
+    /// if recording is paused, the store limits prevent storing it, or IDs are exhausted.
     pub fn insert(&self, mut entry: CaptureEntry) -> Option<u64> {
         if !self.is_recording() || self.config.max_entries == 0 || self.config.max_memory == 0 {
             return None;
         }
 
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        entry.id = id;
         if entry.effective_url.is_empty() {
             entry.effective_url = entry.original_url.clone();
         }
@@ -888,13 +885,10 @@ impl CaptureStore {
             self.config.max_ws_frame_bytes,
         );
 
-        let event = match entry.status {
-            CaptureStatus::Pending => CaptureEvent::Started(entry.summary()),
-            _ => CaptureEvent::Completed(entry.summary()),
-        };
-
+        // Format and clone the event fields before taking the admission lock.
+        let mut summary = entry.summary();
         let mut mem_bytes = entry.estimated_memory_bytes();
-        {
+        let id = {
             let mut inner = self
                 .inner
                 .lock()
@@ -905,23 +899,35 @@ impl CaptureStore {
             }
             if mem_bytes > inner.max_memory {
                 shed_entry_payloads(&mut entry);
+                summary.ws_frame_count = entry.ws_frames.len();
                 mem_bytes = entry.estimated_memory_bytes();
                 if mem_bytes > inner.max_memory {
                     self.evicted_count.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
             }
+            // IDs are pagination cursors: assign in FIFO order and never wrap or reuse.
+            let id = inner.last_id.checked_add(1)?;
+            inner.last_id = id;
+            entry.id = id;
             inner.entries.push_back(TrackedEntry { entry, mem_bytes });
             inner.memory_bytes = inner.memory_bytes.saturating_add(mem_bytes);
             self.evict_if_needed(&mut inner);
-        }
+            id
+        };
 
+        summary.id = id;
+        let event = match summary.status {
+            CaptureStatus::Pending => CaptureEvent::Started(summary),
+            _ => CaptureEvent::Completed(summary),
+        };
         let _ = self.events_tx.send(event);
         Some(id)
     }
 
     /// Mutates an existing entry in-place by `id`, re-enforcing redaction, body caps,
     /// and memory budgets, and optionally publishing a live broadcast event.
+    /// The store-assigned `id` is preserved even if the callback replaces the entry.
     pub fn update_entry<F>(&self, id: u64, emit: CaptureUpdateKind, f: F) -> bool
     where
         F: FnOnce(&mut CaptureEntry),
@@ -939,6 +945,7 @@ impl CaptureStore {
             let old_mem = inner.entries[pos].mem_bytes;
             let entry = &mut inner.entries[pos].entry;
             f(entry);
+            entry.id = id;
             if entry.effective_url.is_empty() {
                 entry.effective_url = entry.original_url.clone();
             }
@@ -1163,4 +1170,22 @@ pub fn format_unix_ms_iso8601(unix_ms: i64) -> String {
         dt.second(),
         dt.millisecond(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_id_exhaustion_preserves_existing_cursors() {
+        let mut store = CaptureStore::new(CaptureConfig::default());
+        store.inner.get_mut().unwrap().last_id = u64::MAX - 1;
+        assert_eq!(store.insert(CaptureEntry::default()), Some(u64::MAX));
+        assert_eq!(store.insert(CaptureEntry::default()), None);
+        assert_eq!(store.get(u64::MAX).unwrap().id, u64::MAX);
+        assert_eq!(store.state().entry_count, 1);
+
+        store.clear();
+        assert_eq!(store.insert(CaptureEntry::default()), None);
+    }
 }

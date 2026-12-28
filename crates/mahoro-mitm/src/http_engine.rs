@@ -42,6 +42,15 @@ use crate::upstream::{
 
 const MAX_IDLE_H1_PER_HOST: usize = 32;
 
+fn next_nonzero_id(counter: &AtomicU64) -> u64 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Sentinel service error used when an interceptor returns [`RequestAction::Drop`] or
 /// [`RequestBodyAction::Drop`] to reset the HTTP/2 stream or close the HTTP/1.1 connection
 /// cleanly without emitting an HTTP response.
@@ -121,11 +130,11 @@ impl HttpEngine {
         }
     }
 
-    /// Allocates a fresh monotonic connection identifier shared across all TLS MITM
-    /// and plaintext HTTP Engine callers backed by this [`HttpEngine`].
+    /// Allocates a connection identifier shared across all TLS MITM and plaintext
+    /// callers of this [`HttpEngine`]. IDs wrap to 1, skipping the unassigned ID 0.
     #[must_use]
     pub fn next_connection_id(&self) -> u64 {
-        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+        next_nonzero_id(&self.next_conn_id)
     }
 
     /// Returns the configured [`UpstreamDialer`].
@@ -587,7 +596,7 @@ async fn handle_request(
     req: hyper::Request<Incoming>,
 ) -> Result<Response<BoxBody>, StreamDropped> {
     let started_at = Instant::now();
-    let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
+    let request_id = next_nonzero_id(&state.next_request_id);
     let (parts, incoming_body) = req.into_parts();
     let original_uri = parts.uri.clone();
     let original_host_header = parts.headers.get(HOST).cloned();
@@ -1648,4 +1657,17 @@ fn bad_gateway(error: &MitmError, downstream_h2: bool) -> Response<BoxBody> {
         *response.version_mut() = Version::HTTP_2;
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_ids_skip_the_unassigned_sentinel_on_wrap() {
+        let counter = AtomicU64::new(u64::MAX);
+        assert_eq!(next_nonzero_id(&counter), u64::MAX);
+        assert_eq!(next_nonzero_id(&counter), 1);
+        assert_eq!(next_nonzero_id(&counter), 2);
+    }
 }
