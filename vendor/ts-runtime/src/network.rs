@@ -328,6 +328,12 @@ impl Network {
         })))
     }
 
+    // Kameo 的重启工厂会留在已停机的 ActorRef 中，不能让它延长平台订阅的寿命。
+    pub(crate) fn restart_source(&self) -> impl Fn() -> Option<Self> + use<> {
+        let weak = Arc::downgrade(&self.0);
+        move || weak.upgrade().map(Self)
+    }
+
     pub(crate) fn addresses(&self) -> io::Result<Vec<InterfaceAddr>> {
         let first = self
             .0

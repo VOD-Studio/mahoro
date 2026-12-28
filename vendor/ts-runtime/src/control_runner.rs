@@ -1,5 +1,5 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use kameo::{
@@ -9,6 +9,7 @@ use kameo::{
     reply::DelegatedReply,
     supervision::RestartPolicy,
 };
+use tokio::sync::watch;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
@@ -33,6 +34,7 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
+    resume_failures: usize,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -53,7 +55,7 @@ enum RegState {
         pending_auth_requests: Vec<ReplySender<AuthResponse>>,
     },
     AuthRequired(url::Url),
-    Registered(HttpConn),
+    Registered(HttpConn, watch::Receiver<bool>),
     AuthKeyRejected,
 }
 
@@ -103,7 +105,7 @@ pub enum ControlRunnerError {
 #[derive(Clone)]
 struct AuthRequired(url::Url);
 
-struct RegisterResult(Result<HttpConn, RegistrationError>);
+struct RegisterResult(Result<HttpConn, RegistrationError>, watch::Receiver<bool>);
 
 impl kameo::Actor for ControlRunner {
     type Args = Params;
@@ -124,12 +126,21 @@ impl kameo::Actor for ControlRunner {
                 let aref = aref.clone();
                 let params = params.clone();
                 async move {
-                    let client = params.env.ask::<DialerActor,_>(
-                        None, DialNext { url: params.config.server_url.clone() }, true
-                    ).await;
+                    let client = params
+                        .env
+                        .ask::<DialerActor, _>(
+                            None,
+                            DialNext {
+                                url: params.config.server_url.clone(),
+                                resume: None,
+                            },
+                            true,
+                        )
+                        .await;
                     let Ok(client) = client else {
                         if let Some(aref) = aref.upgrade() {
-                            drop(aref.tell(RegisterResult(Err(RegistrationError::NetworkError))).await);
+                            let result = Err(RegistrationError::NetworkError);
+                            drop(aref.tell(RegisterResult(result, params.env.link.subscribe())).await);
                         }
                         return;
                     };
@@ -172,7 +183,7 @@ impl kameo::Actor for ControlRunner {
                             }
                             other => other.map(|_| client),
                         };
-                        drop(aref.tell(RegisterResult(result)).await);
+                        drop(aref.tell(RegisterResult(result, params.env.link.subscribe())).await);
 
                         break;
                     }
@@ -202,6 +213,7 @@ impl kameo::Actor for ControlRunner {
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
+            resume_failures: 0,
         })
     }
 }
@@ -347,25 +359,89 @@ impl ControlRunner {
     }
 
     async fn update_map_request(&self) {
-        let RegState::Registered(conn) = &self.state else {
+        let RegState::Registered(conn, link) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
 
-        if self
-            .with_map_request(false, async |req| {
-                send_map_request(
-                    req,
-                    &self.params.config.server_url.join("machine/map").unwrap(),
-                    conn,
-                )
-                .await
-            })
-            .await
-            .is_err()
-        {
-            tracing::warn!("control map update failed");
+        let mut link = link.clone();
+        tokio::select! {
+            biased;
+            _ = link.changed() => {}
+            result = self.with_map_request(false, async |req| {
+                let url = self.params.config.server_url.join("machine/map").unwrap();
+                send_map_request(req, &url, conn).await
+            }) => {
+                if result.is_err() {
+                    tracing::warn!("control map update failed");
+                }
+            }
         }
+    }
+
+    fn can_resume(&self) -> bool {
+        matches!(
+            *self.params.session.state.borrow(),
+            DeviceState::Running | DeviceState::Reauthenticating
+        )
+    }
+
+    async fn resume_map(&mut self, slf: &ActorRef<Self>, delay: Duration) {
+        // 已认证设备只需重新建立 TS2021 流，保留虚拟网卡、对端及存量 TCP。
+        // 清除本机映射，避免在新流只收到心跳时误报 Running。
+        self.self_node = None;
+        if !matches!(self.state, RegState::NotRegistered { .. }) {
+            self.state = RegState::NotRegistered {
+                pending_auth_requests: Vec::new(),
+            };
+        }
+        self.params
+            .session
+            .state
+            .send_replace(DeviceState::Reauthenticating);
+
+        let env = self.params.env.clone();
+        let url = self.params.config.server_url.clone();
+        let actor = slf.downgrade();
+        let mut link = env.link.subscribe();
+        Task::spawn_link(slf, async move {
+            if !delay.is_zero() {
+                tokio::select! {
+                    _ = link.changed() => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if link.wait_for(|online| *online).await.is_err() {
+                return;
+            }
+            let dial = DialNext {
+                url,
+                resume: Some(link.clone()),
+            };
+            let result = env
+                .ask::<DialerActor, _>(None, dial, true)
+                .await
+                .map_err(|_| RegistrationError::NetworkError);
+            if let Some(actor) = actor.upgrade() {
+                drop(actor.tell(RegisterResult(result, link)).await);
+            }
+        })
+        .await;
+    }
+
+    async fn retry_interrupted_map(&mut self, slf: &ActorRef<Self>) -> bool {
+        // 原链路的 EOF 常早于宿主切网通知，新链路也可能还不能拨号。仅重拨已认证的
+        // 控制流，首次登录、访问拒绝和节点过期不走这里；新的链路事件可打断退避。
+        const DELAYS_MS: [u64; 4] = [350, 1000, 2000, 4000];
+        let Some(&ms) = DELAYS_MS.get(self.resume_failures) else {
+            return false;
+        };
+        if !self.can_resume() {
+            return false;
+        }
+        self.resume_failures += 1;
+        self.resume_map(slf, Duration::from_millis(ms)).await;
+        true
     }
 }
 
@@ -398,8 +474,18 @@ impl Message<RegisterResult> for ControlRunner {
             return;
         }
 
+        let mut link = msg.1;
+        if self.can_resume() && link.has_changed().unwrap_or(false) {
+            self.resume_map(ctx.actor_ref(), Duration::ZERO).await;
+            return;
+        }
         let conn = match msg.0 {
             Ok(conn) => conn,
+            Err(RegistrationError::NetworkError)
+                if self.retry_interrupted_map(ctx.actor_ref()).await =>
+            {
+                return;
+            }
             Err(error) => {
                 let kind = match error {
                     RegistrationError::NetworkError => std::io::ErrorKind::NetworkUnreachable,
@@ -416,16 +502,27 @@ impl Message<RegisterResult> for ControlRunner {
             }
         };
 
-        self.state
-            .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
-
-        let Ok(reader) = self
-            .with_map_request(true, async |req| {
+        self.state.update(
+            RegState::Registered(conn.clone(), link.clone()),
+            AuthResponse::Authorized,
+        );
+        let result = tokio::select! {
+            biased;
+            _ = link.changed(), if self.can_resume() => {
+                self.resume_map(ctx.actor_ref(), Duration::ZERO).await;
+                return;
+            }
+            result = self.with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
-                send_map_request(req, &map_url, &conn).await
-            })
-            .await
-        else {
+                send_map_request(req, &map_url, &conn).await.map_err(ControlError::from)
+            }) => result,
+        };
+        let Ok(reader) = result else {
+            if matches!(result, Err(ControlError::NetworkError(_)))
+                && self.retry_interrupted_map(ctx.actor_ref()).await
+            {
+                return;
+            }
             self.params
                 .session
                 .state
@@ -434,7 +531,10 @@ impl Message<RegisterResult> for ControlRunner {
             return;
         };
 
-        let stream = map_stream(reader).map(Arc::new);
+        // 旧物理网络可能长时间不返回 EOF。让重绑和 EOF 共用唯一的流结束事件。
+        let stream = map_stream(reader).map(Arc::new).take_until(async move {
+            let _ = link.changed().await;
+        });
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
     }
@@ -463,6 +563,14 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             StreamMessage::Next(msg) => msg,
 
             StreamMessage::Finished(_) => {
+                let switched = matches!(&self.state, RegState::Registered(_, link) if link.has_changed().unwrap_or(false));
+                if self.can_resume() && (self.self_node.is_some() || switched) {
+                    self.resume_map(ctx.actor_ref(), Duration::ZERO).await;
+                    return;
+                }
+                if self.retry_interrupted_map(ctx.actor_ref()).await {
+                    return;
+                }
                 self.params
                     .session
                     .state
@@ -491,8 +599,12 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
         {
             session.browser.send_replace(Some(url.clone()));
         }
-        if let RegState::Registered(conn) = &self.state {
-            let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
+        if let RegState::Registered(conn, link) = &self.state {
+            let mut link = link.clone();
+            tokio::select! {
+                _ = link.changed() => {}
+                _ = handle_ping(&msg, &self.params.config.server_url, conn) => {}
+            }
         }
 
         if let Some(dial_plan) = &msg.dial_plan
@@ -518,6 +630,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             {
                 return;
             }
+            self.resume_failures = 0;
             self.self_node = Some(node.clone());
         }
 
@@ -623,10 +736,26 @@ impl kameo::Actor for DialerActor {
 #[kameo::messages]
 impl DialerActor {
     #[message]
-    async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys, &self.env.underlay)
-            .await
+    async fn dial_next(
+        &mut self,
+        url: url::Url,
+        resume: Option<watch::Receiver<bool>>,
+    ) -> Result<HttpConn, ts_control::Error> {
+        let dial =
+            self.dialer
+                .full_connect_next(&url, &self.env.keys.machine_keys, &self.env.underlay);
+        let Some(mut link) = resume else {
+            return dial.await;
+        };
+        // 同一拨号器串行处理请求；不能让已失效链路的握手挡住下一次切网。
+        let failed = ControlError::NetworkError(ts_control::Operation::ConnectToControlServer);
+        tokio::select! {
+            biased;
+            _ = link.changed() => Err(failed),
+            result = tokio::time::timeout(Duration::from_secs(15), dial) => {
+                result.unwrap_or(Err(failed))
+            }
+        }
     }
 
     #[message]

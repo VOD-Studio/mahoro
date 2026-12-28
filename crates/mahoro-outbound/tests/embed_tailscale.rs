@@ -106,6 +106,9 @@ async fn tailscale_login_shares_the_dial_generation_and_survives_a_caller_timeou
         assert_eq!(click.await.unwrap(), TailscaleLogin::Pending);
         resume();
         assert!(created.is_empty());
+        // 保留一个不会继续轮询的真实拨号，模拟切网后仍被转发层持有的旧连接。
+        let mut retained = proxy.dial_tcp(&target, &ctx);
+        assert!(futures_util::poll!(&mut retained).is_pending());
         socket
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nsecret")
             .await
@@ -134,6 +137,7 @@ async fn tailscale_login_shares_the_dial_generation_and_survives_a_caller_timeou
             proxy.tailscale_login(&ctx).await.unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        assert!(retained.await.is_err());
         assert!(set_tailscale_network_provider(old).is_none());
     })
     .await

@@ -45,6 +45,7 @@ pub use task::{ErasedTask, Task};
 /// The runtime for a tailscale device.
 pub struct Runtime {
     env: Env,
+    _network: Option<network::Network>,
 }
 
 /// 控制端注册不代表可转发；收到本机节点映射后才进入 Running。
@@ -133,12 +134,19 @@ impl kameo::Actor for Runtime {
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
-        // 只有直连传输消费物理网络事件，不能让其他长连接任务持有平台订阅。
-        direct::DirectActor::supervise(&slf, (env.clone(), config.network))
-            .spawn()
-            .await
-            .wait_for_startup_result()
-            .await?;
+        // 平台订阅与运行中的设备同寿命，仅直连传输消费事件。重启工厂只存弱引用。
+        direct::DirectActor::supervise_with(&slf, {
+            let env = env.clone();
+            let source = config
+                .network
+                .as_ref()
+                .map(network::Network::restart_source);
+            move || (env.clone(), source.as_ref().and_then(|get| get()))
+        })
+        .spawn()
+        .await
+        .wait_for_startup_result()
+        .await?;
 
         route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
             .spawn()
@@ -203,7 +211,10 @@ impl kameo::Actor for Runtime {
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
 
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            _network: config.network,
+        })
     }
 }
 

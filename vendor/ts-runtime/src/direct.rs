@@ -465,6 +465,9 @@ impl Message<StreamMessage<netmon::HostChange, (), ()>> for DirectActor {
         if replace {
             // 已排队的旧套接字报文和 STUN 结果不能跨越重绑边界。
             self.generation += 1;
+            self.env
+                .link
+                .send_replace(change.action != LinkAction::Offline);
             self.sock4 = None;
             self.sock6 = None;
             self.stun_addr = None;

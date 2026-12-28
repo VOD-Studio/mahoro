@@ -68,9 +68,30 @@ impl Uniderp {
     }
 }
 
-async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+async fn start_runner(mut runner: Runner, mut link: watch::Receiver<bool>) {
+    // 保留区域和队列，只撤销旧物理网络上的拨号或收发。离线期间不发起连接。
+    let mut backoff = Duration::from_secs(1);
+    while link.wait_for(|online| *online).await.is_ok() {
+        let started = Instant::now();
+        tokio::select! {
+            biased;
+            _ = link.changed() => {
+                backoff = Duration::from_secs(1);
+                continue;
+            }
+            result = runner.run() => {
+                if let Err(e) = result {
+                    tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+                }
+            }
+        }
+        if started.elapsed() >= Runner::INACTIVITY_TIMEOUT {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::select! {
+            _ = link.changed() => backoff = Duration::from_secs(1),
+            _ = tokio::time::sleep(backoff) => backoff = (backoff * 2).min(Duration::from_secs(60)),
+        }
     }
 }
 
@@ -109,7 +130,11 @@ impl kameo::Actor for Uniderp {
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
         };
 
-        let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
+        let task = Task::spawn_link(
+            &slf,
+            start_runner(runner.clone(), args.env.link.subscribe()).boxed(),
+        )
+        .await;
 
         args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
@@ -194,7 +219,8 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
 
                         self.task = Task::spawn_link(
                             ctx.actor_ref(),
-                            start_runner(self.runner_state.clone()).boxed(),
+                            start_runner(self.runner_state.clone(), self.env.link.subscribe())
+                                .boxed(),
                         )
                         .await;
                     }

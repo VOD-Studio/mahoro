@@ -30,6 +30,8 @@ pub struct Env {
     pub underlay: ts_control::NetUnderlay,
     pub udp_binder: Option<Arc<dyn crate::network::UdpSocketBinder>>,
     pub host_network: bool,
+    // 复用直连传输的唯一宿主订阅。同为在线的两次通知也表示物理套接字需要重建。
+    pub(crate) link: tokio::sync::watch::Sender<bool>,
     pub routes: crate::routes::Routing,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
@@ -52,6 +54,7 @@ impl Env {
             underlay,
             udp_binder,
             host_network,
+            link: tokio::sync::watch::Sender::new(true),
             routes,
             notifier,
         }

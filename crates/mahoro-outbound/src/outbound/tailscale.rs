@@ -19,7 +19,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use tailscale::netstack::{TcpStream, UdpSocket};
 use tailscale::{Config, Device, DeviceState, ExitNodeSelector};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -182,7 +182,7 @@ pub(super) struct Tailscale {
     name: String,
     profile: Arc<Profile>,
     state: SafePath,
-    runtime: Arc<AsyncMutex<Option<Generation>>>,
+    runtime: AsyncMutex<Option<Generation>>,
     delays: DelayStore,
 }
 
@@ -265,50 +265,18 @@ impl Tailscale {
         )
     }
 
-    async fn retire(active: &mut Option<Generation>) {
-        if let Some(Generation::Started(previous)) = active.take()
-            && let Some(mut previous) = Arc::into_inner(previous)
-            && let Some((device, lock)) = previous.node.take()
-        {
-            let _ = tokio::spawn(RunningDevice::stop(device, lock)).await;
-        }
-    }
-
-    fn retire_on_failure(
-        slot: std::sync::Weak<AsyncMutex<Option<Generation>>>,
-        runtime: &Arc<RunningDevice>,
-    ) {
-        // 所有登录请求都可能已经取消。终态仍须释放监听与目录锁，不能等下一次拨号。
-        let mut state = runtime.device().watch_state();
-        let generation = Arc::downgrade(runtime);
-        let starter = tokio::task::id();
-        tokio::spawn(async move {
-            let _ = state.wait_for(Self::terminal).await;
-            if let Some(slot) = slot.upgrade() {
-                let mut active = slot.lock().await;
-                let current = match &*active {
-                    // 首个调用方被取消时，设备仍可能由启动任务的返回值持有。
-                    Some(Generation::Starting(job)) => job.0.id() == starter,
-                    Some(Generation::Started(device)) => generation.as_ptr() == Arc::as_ptr(device),
-                    None => false,
-                };
-                if current {
-                    Self::retire(&mut active).await;
-                }
-            }
-        });
-    }
-
     async fn started(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
         let mut active = self.runtime.lock().await;
-        if let Some(Generation::Started(runtime)) = &*active
-            && Self::terminal(&runtime.device().device_state())
-        {
-            Self::retire(&mut active).await;
-        }
         if let Some(Generation::Started(runtime)) = &*active {
-            runtime.underlay.refresh(ctx);
-            return Ok(runtime.clone());
+            if !Self::terminal(&runtime.device().device_state())
+                && runtime.stopped.has_changed().is_ok()
+            {
+                runtime.underlay.refresh(ctx);
+                return Ok(runtime.clone());
+            }
+            // 等待本代释放目录锁。调用方取消时保留原代，下一次拨号仍会等待同一屏障。
+            let _ = runtime.stopped.clone().changed().await;
+            *active = None;
         }
         if active.is_none() {
             let profile = self.profile.clone();
@@ -320,13 +288,9 @@ impl Tailscale {
                 profile.preference,
             );
             let has_upstream_proxy = ctx.has_upstream_proxy();
-            let slot = Arc::downgrade(&self.runtime);
             // A DNS or dial timeout can end its caller before registration completes.
             *active = Some(Generation::Starting(Starting(tokio::spawn(async move {
-                let runtime =
-                    RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await?;
-                Self::retire_on_failure(slot, &runtime);
-                Ok(runtime)
+                RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await
             }))));
         }
         let Some(Generation::Starting(starting)) = active.as_mut() else {
@@ -345,7 +309,8 @@ fn registration_error(kind: io::ErrorKind) -> io::Error {
 }
 
 struct RunningDevice {
-    node: Option<(Device, File)>,
+    node: Device,
+    stopped: watch::Receiver<()>,
     underlay: Arc<TailscaleUnderlay>,
     doh: doh::Clients,
     peer_dns: Arc<mahoro_dns::WireCache>,
@@ -437,8 +402,23 @@ impl RunningDevice {
         let device = Device::new(&options, profile.auth_key.clone())
             .await
             .map_err(|_| io::Error::other("cannot start Tailscale device"))?;
+        // 旧 TCP、UDP 或未继续轮询的拨号都可能长期持有 RunningDevice。
+        // 目录锁只跟随 SDK 的写入生命周期，不等待这些引用全部消失。
+        let (owner, stopped) = watch::channel(());
+        let node = device.clone();
+        tokio::spawn(async move {
+            let mut state = device.watch_state();
+            tokio::select! {
+                _ = state.wait_for(Tailscale::terminal) => {}
+                _ = owner.closed() => {}
+            }
+            let _ = device.force_shutdown(Some(Duration::from_secs(3))).await;
+            drop(directory_lock);
+            drop(owner);
+        });
         Ok(Arc::new(Self {
-            node: Some((device, directory_lock)),
+            node,
+            stopped,
             underlay,
             doh: doh::Clients::default(),
             peer_dns: Arc::default(),
@@ -464,13 +444,8 @@ impl RunningDevice {
             }
     }
 
-    async fn stop(device: Device, directory_lock: File) {
-        let _ = device.shutdown(Some(Duration::from_secs(3))).await;
-        drop(directory_lock);
-    }
-
     fn device(&self) -> &Device {
-        &self.node.as_ref().expect("running device owns its state").0
+        &self.node
     }
 
     async fn open_udp(self: &Arc<Self>, remote: IpAddr) -> io::Result<LeasedUdp> {
@@ -616,16 +591,6 @@ impl RunningDevice {
             return Ok(answer);
         }
         self.forward_dns(&config, request, question).await
-    }
-}
-
-impl Drop for RunningDevice {
-    fn drop(&mut self) {
-        if let Some((device, directory_lock)) = self.node.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(Self::stop(device, directory_lock));
-        }
     }
 }
 
