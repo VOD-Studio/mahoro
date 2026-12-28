@@ -66,6 +66,7 @@ impl DatagramQueue {
     }
 
     /// Drives a packet socket whose routing and read tasks have their own lifecycle.
+    /// Receive capacity is clamped to Tokio's supported nonzero range.
     pub fn with_driver<Fut>(
         peer: SocketAddr,
         receive_capacity: usize,
@@ -75,7 +76,8 @@ impl DatagramQueue {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let (outgoing, packets) = mpsc::channel(QUEUE_CAPACITY);
-        let (responses, incoming) = mpsc::channel(receive_capacity);
+        let capacity = receive_capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let (responses, incoming) = mpsc::channel(capacity);
         let mut driver = JoinSet::new();
         driver.spawn(drive(packets, responses));
         Self {
@@ -127,5 +129,29 @@ pub fn wildcard_addr(peer: SocketAddr) -> SocketAddr {
     match peer {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extreme_receive_capacities_deliver_complete_packets() {
+        for capacity in [0, usize::MAX] {
+            let queue = DatagramQueue::with_driver(
+                "127.0.0.1:53".parse().unwrap(),
+                capacity,
+                |_, packets| async move {
+                    packets.send(Ok(vec![1, 2, 3])).await.unwrap();
+                },
+            );
+            assert_eq!(
+                std::future::poll_fn(|cx| queue.poll_recv_packet(cx))
+                    .await
+                    .unwrap(),
+                [1, 2, 3]
+            );
+        }
     }
 }
