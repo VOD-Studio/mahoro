@@ -11,11 +11,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock, RwLockReadGuard, TryLockError, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mahoro_dns::fakeip::FakeIpLeaseStore;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    TransactionError, WriteTransaction,
+};
 
 pub mod logbook;
 
@@ -127,10 +130,79 @@ impl EtagWithHash {
     }
 }
 
+struct CacheDatabase {
+    path: Option<PathBuf>,
+    session: RwLock<Session>,
+}
+
+struct Session {
+    database: Option<Database>,
+    last_reopen: Option<Instant>,
+}
+
+impl CacheDatabase {
+    fn begin_read(&self) -> Result<ReadTransaction, redb::Error> {
+        self.begin(Database::begin_read)
+    }
+
+    fn begin_write(&self) -> Result<WriteTransaction, redb::Error> {
+        self.begin(Database::begin_write)
+    }
+
+    // After a backend I/O failure redb permanently refuses new writes on this
+    // handle. Reopen only for a *new* transaction: never replay a failed commit.
+    fn begin<T>(
+        &self,
+        start: fn(&Database) -> Result<T, TransactionError>,
+    ) -> Result<T, redb::Error> {
+        let session = self.session.try_read().map_err(session_error)?;
+        if let Some(db) = &session.database {
+            match start(db) {
+                Err(TransactionError::Storage(StorageError::PreviousIo)) => {}
+                other => return other.map_err(Into::into),
+            }
+        }
+        let path = self.path.as_deref().ok_or(StorageError::PreviousIo)?;
+        let previous = session.last_reopen;
+        drop(session);
+
+        // Do not wait behind another recovery or transactions that are still
+        // starting. A stale contender cannot close a freshly replaced handle.
+        let mut session = self.session.try_write().map_err(session_error)?;
+        if session.last_reopen != previous
+            || previous.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return Err(StorageError::PreviousIo.into());
+        }
+        drop(session.database.take());
+        let opened = Database::builder()
+            .set_cache_size(PAGE_CACHE_BYTES)
+            .open(path);
+        session.last_reopen = Some(Instant::now());
+        let db = session.database.insert(opened?);
+        let result = start(db).map_err(Into::into);
+        drop(session);
+        eprintln!(
+            "cache: reopened {} after storage I/O failure",
+            path.display()
+        );
+        result
+    }
+}
+
+#[track_caller]
+fn session_error<T>(error: TryLockError<T>) -> redb::Error {
+    match error {
+        TryLockError::WouldBlock => TransactionError::WouldBlock.into(),
+        TryLockError::Poisoned(_) => {
+            StorageError::LockPoisoned(std::panic::Location::caller()).into()
+        }
+    }
+}
+
 /// 本地 redb 缓存，默认使用磁盘文件 `mahoro-cache.redb`。
 pub struct CacheStore {
-    db: Database,
-    path: Option<PathBuf>,
+    db: CacheDatabase,
     // None 表示由宿主管理选择，配置热切换也不能启用全局 selected 表。
     store_selected: Option<AtomicBool>,
     active_fakeip_ranges: RwLock<ActiveFakeIpRanges>,
@@ -148,7 +220,7 @@ struct ActiveFakeIpRanges {
 impl fmt::Debug for CacheStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CacheStore")
-            .field("path", &self.path)
+            .field("path", &self.db.path)
             .field("store_selected", &self.store_selected())
             .finish()
     }
@@ -272,8 +344,13 @@ impl CacheStore {
             .map_err(|e| CacheError::Db(e.to_string()))?;
 
         Ok(Self {
-            db,
-            path,
+            db: CacheDatabase {
+                path,
+                session: RwLock::new(Session {
+                    database: Some(db),
+                    last_reopen: None,
+                }),
+            },
             store_selected,
             active_fakeip_ranges: RwLock::default(),
         })
@@ -282,7 +359,8 @@ impl CacheStore {
     /// Returns the filesystem path of the cache database.
     #[cfg(not(feature = "embed"))]
     pub fn path(&self) -> &Path {
-        self.path
+        self.db
+            .path
             .as_deref()
             .expect("non-embed cache is disk-backed")
     }
@@ -290,7 +368,7 @@ impl CacheStore {
     /// 返回磁盘缓存的文件路径；纯内存缓存没有路径。
     #[cfg(feature = "embed")]
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.db.path.as_deref()
     }
 
     /// 按配置更新节点选择开关。宿主禁用全局选择时忽略此设置。
@@ -767,7 +845,7 @@ impl CacheStore {
 
 /// Bidirectional host ↔ IP lease table view (IPv4 or IPv6) inside [`CacheStore`].
 pub struct FakeIpStore<'a> {
-    db: &'a Database,
+    db: &'a CacheDatabase,
     host_table: TableDefinition<'static, &'static str, &'static [u8]>,
     ip_table: TableDefinition<'static, &'static [u8], &'static str>,
     address_family: u8,
@@ -1131,7 +1209,7 @@ fn decode_storage_value(raw: &[u8]) -> Option<(u128, &[u8])> {
 #[cfg(test)]
 mod tests {
     use mahoro_common::atomic::AtomicU64;
-    use redb::{ReadableDatabase, ReadableTable};
+    use redb::ReadableTable;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
