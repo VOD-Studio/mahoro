@@ -143,20 +143,18 @@ impl Balance {
                             (0..count).find(|&index| alive(index)).unwrap_or(0)
                         });
                 }
-                let cached = cache.get(&key).copied();
+                let cached = cache.get(&key).copied().filter(|&index| index < count);
                 let candidate = || {
                     let nanos =
                         i64::try_from(Timestamp::now().as_nanoseconds()).unwrap_or_default();
                     jump_hash(key.wrapping_add(nanos as u64), count)
                 };
-                let first = cached
-                    .filter(|&index| index < count)
-                    .unwrap_or_else(candidate);
+                let first = cached.unwrap_or_else(candidate);
                 let selected = std::iter::once(first)
                     .chain(std::iter::repeat_with(candidate))
                     .take(STICKY_ATTEMPTS)
                     .find(|&index| alive(index));
-                if cached.is_none() || selected != Some(first) {
+                if cached.is_none() || selected != cached {
                     cache.insert(key, selected.unwrap_or(0));
                 }
                 selected.unwrap_or(0)
@@ -258,6 +256,33 @@ mod tests {
         metadata.host = "b.example.org".to_owned();
         assert_eq!(balance.hash(&metadata, true), user);
         assert_eq!(balance.hash(&metadata, false), user);
+    }
+
+    #[tokio::test]
+    async fn sticky_sessions_keep_the_replacement_when_members_grow_back() {
+        let balance = Balance::new(BalanceStrategy::StickySessions, false);
+        let StrategyState::Sticky(cache) = &balance.state else {
+            unreachable!()
+        };
+        let members: [Arc<dyn ProxyAdapter>; 3] = [
+            Arc::new(DirectAdapter::new()),
+            Arc::new(DirectAdapter::new()),
+            Arc::new(DirectAdapter::new()),
+        ];
+        let metadata = Metadata::default();
+        let key = balance.hash(&metadata, true);
+        cache.lock().unwrap().insert(key, 2);
+
+        // Inspecting the smaller group must not change the original affinity.
+        let preview =
+            crate::group::preview(async { balance.pick(&members[..2], &metadata, "", false) });
+        assert_eq!(preview.await, 0);
+        assert_eq!(balance.pick(&members, &metadata, "", true), 2);
+
+        // Both remaining members are healthy, so the first candidate always wins.
+        let selected = balance.pick(&members[..2], &metadata, "", true);
+        assert!(selected < 2);
+        assert_eq!(balance.pick(&members, &metadata, "", true), selected);
     }
 
     #[test]
