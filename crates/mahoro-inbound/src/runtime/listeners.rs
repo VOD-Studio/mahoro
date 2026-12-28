@@ -94,24 +94,34 @@ impl ListenerChanges {
         for kind in Inbound::ORDER {
             let requested = kind.port(raw);
             let port = u16::try_from(requested).ok().filter(|&port| port != 0);
-            let address = host
+            let tcp = host
                 .as_ref()
                 .ok()
                 .copied()
                 .zip(port)
-                .map(|(mut addr, port)| {
-                    addr.set_port(port);
-                    addr
+                .map(|(mut address, port)| {
+                    address.set_port(port);
+                    ListenerKey {
+                        address,
+                        transport: ListenerTransport::Tcp,
+                        mode: kind.socket_mode(),
+                    }
                 });
 
+            // A partial rollback can leave just one transport. Retry missing
+            // required sockets even when the requested address hasn't changed.
+            if let Some(tcp) = tcp {
+                let udp = ListenerKey {
+                    transport: ListenerTransport::Udp,
+                    ..tcp
+                };
+                let active = |key| tasks.get(&key).is_some_and(|task| task.kind == kind);
+                if active(tcp) && (!kind.serves_udp() || udp.optional_udp() || active(udp)) {
+                    continue;
+                }
+            }
             // Keep later services in place during each bind. For example,
             // HTTP cannot take the old Mixed port until the next reload.
-            if tasks
-                .iter()
-                .any(|(key, task)| task.kind == kind && Some(key.address) == address)
-            {
-                continue;
-            }
             for (key, task) in tasks.extract_if(.., |_, task| task.kind == kind) {
                 #[cfg(windows)]
                 if key.transport == ListenerTransport::Tcp && !task.task.is_finished() {
@@ -121,7 +131,7 @@ impl ListenerChanges {
                 let _ = task.task.await;
                 changes.stopped.push((key, task.kind, task.options));
             }
-            let Some(address) = address else {
+            let Some(tcp) = tcp else {
                 if requested != 0 {
                     if let Err(error) = &host {
                         kind.log_error(logs, format_args!("listen tcp: {error}"));
@@ -135,11 +145,7 @@ impl ListenerChanges {
                 }
                 continue;
             };
-            let tcp = ListenerKey {
-                address,
-                transport: ListenerTransport::Tcp,
-                mode: kind.socket_mode(),
-            };
+            let address = tcp.address;
             let listener = match BoundListener::open(tcp, 0, options).await {
                 Ok(listener) => listener,
                 Err(error) => {
@@ -195,10 +201,21 @@ impl ListenerChanges {
         live: Live,
         udp_sessions: &SocksUdpSessions,
     ) -> Result<(), String> {
+        use std::fmt::Write;
+
         drop(self.pending);
+        let mut failures = String::new();
         for (key, kind, options) in self.stopped {
-            let listener = BoundListener::bind(key, 0, options)
-                .map_err(|error| format!("restore {key}: {error}"))?;
+            let listener = match BoundListener::bind(key, 0, options) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    if !failures.is_empty() {
+                        failures.push_str("; ");
+                    }
+                    let _ = write!(failures, "restore {key}: {error}");
+                    continue;
+                }
+            };
             let task = listener.spawn(key, kind, live.clone(), udp_sessions);
             tasks.insert(
                 key,
@@ -209,7 +226,11 @@ impl ListenerChanges {
                 },
             );
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures)
+        }
     }
 }
 
@@ -245,6 +266,96 @@ mod tests {
         for host in ["LOCALHOST", "localhost.", "127.1", "127.0.0.01"] {
             raw.bind_address = host.to_owned();
             assert!(bind_host(&raw).await.is_err(), "{host}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rollback_reports_all_conflicts_and_restores_other_listeners() {
+        use super::super::{Access, Snapshot};
+        use mahoro_core::tunnel::Tunnel;
+        use tokio::net::TcpListener;
+
+        async fn bind() -> (ListenerKey, TcpListener) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let key = ListenerKey {
+                address: listener.local_addr().unwrap(),
+                transport: ListenerTransport::Tcp,
+                mode: Inbound::Http.socket_mode(),
+            };
+            (key, listener)
+        }
+
+        // Another process took HTTP and SOCKS UDP. The candidate listener
+        // must release the old SOCKS TCP port before restoration.
+        let (http, _busy_http) = bind().await;
+        let (socks, candidate, busy_udp) = loop {
+            let (key, listener) = bind().await;
+            match std::net::UdpSocket::bind(key.address) {
+                Ok(udp) => break (key, listener, udp),
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(err) => panic!("{err}"),
+            }
+        };
+        let udp = ListenerKey {
+            transport: ListenerTransport::Udp,
+            ..socks
+        };
+        let mut raw = Arc::new(RawConfig {
+            socks_port: socks.address.port() as isize,
+            ..RawConfig::default()
+        });
+        let access = Arc::new(Access::new(&raw).unwrap());
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let live: Live = Arc::new(move || Snapshot {
+            access: access.clone(),
+            tunnel: tunnel.clone(),
+        });
+        let options = raw.tcp_listen_options();
+        let changes = ListenerChanges {
+            pending: vec![(socks, Inbound::Mixed, BoundListener::Tcp(candidate))],
+            stopped: vec![
+                (http, Inbound::Http, options),
+                (socks, Inbound::Socks, options),
+                (udp, Inbound::Socks, options),
+            ],
+        };
+        let mut tasks = ListenerTasks::new();
+        let sessions = SocksUdpSessions::default();
+        let error = changes
+            .rollback(&mut tasks, live.clone(), &sessions)
+            .unwrap_err();
+        for key in [http, udp] {
+            assert!(error.contains(&format!("restore {key}:")), "{error}");
+        }
+        assert!(tasks[&socks].kind == Inbound::Socks);
+        assert_eq!(
+            std::net::TcpListener::bind(socks.address)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+
+        // A subsequent unchanged reload must repair the missing transport.
+        drop(busy_udp);
+        let (logs, _messages) = mpsc::channel(1);
+        let changes = ListenerChanges::prepare(
+            &mut tasks,
+            &mut raw,
+            super::super::Logs {
+                sender: &logs,
+                fallback: |_, message| panic!("{message}"),
+            },
+        )
+        .await;
+        changes.start(&mut tasks, live, &sessions);
+        assert_eq!(
+            std::net::UdpSocket::bind(socks.address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        for listener in tasks.into_values() {
+            listener.task.abort();
+            let _ = listener.task.await;
         }
     }
 
