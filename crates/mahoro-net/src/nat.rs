@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use tokio::sync::Mutex;
 
@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 #[derive(Debug)]
 pub struct NatTable<K, V> {
     mapping: RwLock<HashMap<K, V>>,
-    locks: RwLock<HashMap<K, Arc<Mutex<()>>>>,
+    locks: RwLock<HashMap<K, Weak<Mutex<()>>>>,
 }
 
 impl<K, V> Default for NatTable<K, V> {
@@ -44,13 +44,17 @@ impl<K: Eq + Hash + Clone, V: Clone> NatTable<K, V> {
         }
     }
 
-    /// Removes the NAT entry and its per-key creation lock.
+    /// Removes the NAT entry without splitting a creation lock still held by a caller.
     pub fn delete(&self, key: &K) {
         if let Ok(mut guard) = self.mapping.write() {
             guard.remove(key);
         }
-        if let Ok(mut guard) = self.locks.write() {
-            guard.remove(key);
+        let mut locks = self
+            .locks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locks.get(key).is_some_and(|lock| lock.strong_count() == 0) {
+            locks.remove(key);
         }
     }
 
@@ -58,19 +62,29 @@ impl<K: Eq + Hash + Clone, V: Clone> NatTable<K, V> {
     /// source do not dial duplicate upstream sessions.
     #[must_use]
     pub fn get_or_create_lock(&self, key: &K) -> Arc<Mutex<()>> {
-        if let Ok(guard) = self.locks.read()
-            && let Some(lock) = guard.get(key)
+        if let Some(lock) = self
+            .locks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .and_then(Weak::upgrade)
         {
-            return Arc::clone(lock);
+            return lock;
         }
-        if let Ok(mut guard) = self.locks.write() {
-            return Arc::clone(
-                guard
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            );
+        let mut locks = self
+            .locks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
         }
-        Arc::new(Mutex::new(()))
+        // A cancelled creator can disappear without a corresponding delete.
+        if locks.len() == locks.capacity() {
+            locks.retain(|_, lock| lock.strong_count() != 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Returns the number of active NAT entries.
@@ -89,6 +103,23 @@ impl<K: Eq + Hash + Clone, V: Clone> NatTable<K, V> {
 #[cfg(test)]
 mod tests {
     use super::NatTable;
+
+    #[test]
+    fn deletion_keeps_waiters_on_the_same_creation_lock() {
+        let table = NatTable::<u16, u16>::new();
+        table.set(7, 99);
+        let first = table.get_or_create_lock(&7);
+        let guard = first.try_lock().unwrap();
+        table.delete(&7);
+        assert!(table.get(&7).is_none());
+        let next = table.get_or_create_lock(&7);
+        assert!(next.try_lock().is_err());
+        drop(guard);
+        assert!(next.try_lock().is_ok());
+        let weak = std::sync::Arc::downgrade(&first);
+        drop((first, next));
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn nat_table_crud_and_lock() {
