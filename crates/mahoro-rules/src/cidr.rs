@@ -204,62 +204,67 @@ impl IpRange {
     }
 
     /// Decomposes this inclusive range into the minimal list of canonical CIDR prefixes.
+    /// A range whose lower bound exceeds its upper bound is empty.
     #[must_use]
     pub fn prefixes(&self) -> Vec<IpPrefix> {
         let mut out = Vec::new();
         match *self {
-            Self::V4(mut from, to) => loop {
-                let max_align = if from == 0 { 32 } else { from.trailing_zeros() };
-                let rem = to - from;
-                let max_span = if rem == u32::MAX {
-                    32
-                } else {
-                    31 - (rem + 1).leading_zeros()
-                };
-                let host_bits = max_align.min(max_span);
-                let prefix_bits = (32 - host_bits) as u8;
-                out.push(IpPrefix {
-                    addr: IpAddr::V4(Ipv4Addr::from(from)),
-                    bits: prefix_bits,
-                });
-                let span_end = if host_bits == 32 {
-                    u32::MAX
-                } else {
-                    from + ((1u32 << host_bits) - 1)
-                };
-                if span_end == to {
-                    break;
+            Self::V4(mut from, to) => {
+                while from <= to {
+                    let max_align = if from == 0 { 32 } else { from.trailing_zeros() };
+                    let rem = to - from;
+                    let max_span = if rem == u32::MAX {
+                        32
+                    } else {
+                        31 - (rem + 1).leading_zeros()
+                    };
+                    let host_bits = max_align.min(max_span);
+                    let prefix_bits = (32 - host_bits) as u8;
+                    out.push(IpPrefix {
+                        addr: IpAddr::V4(Ipv4Addr::from(from)),
+                        bits: prefix_bits,
+                    });
+                    let span_end = if host_bits == 32 {
+                        u32::MAX
+                    } else {
+                        from + ((1u32 << host_bits) - 1)
+                    };
+                    if span_end == to {
+                        break;
+                    }
+                    from = span_end + 1;
                 }
-                from = span_end + 1;
-            },
-            Self::V6(mut from, to) => loop {
-                let max_align = if from == 0 {
-                    128
-                } else {
-                    from.trailing_zeros()
-                };
-                let rem = to - from;
-                let max_span = if rem == u128::MAX {
-                    128
-                } else {
-                    127 - (rem + 1).leading_zeros()
-                };
-                let host_bits = max_align.min(max_span);
-                let prefix_bits = (128 - host_bits) as u8;
-                out.push(IpPrefix {
-                    addr: IpAddr::V6(Ipv6Addr::from(from)),
-                    bits: prefix_bits,
-                });
-                let span_end = if host_bits == 128 {
-                    u128::MAX
-                } else {
-                    from + ((1u128 << host_bits) - 1)
-                };
-                if span_end == to {
-                    break;
+            }
+            Self::V6(mut from, to) => {
+                while from <= to {
+                    let max_align = if from == 0 {
+                        128
+                    } else {
+                        from.trailing_zeros()
+                    };
+                    let rem = to - from;
+                    let max_span = if rem == u128::MAX {
+                        128
+                    } else {
+                        127 - (rem + 1).leading_zeros()
+                    };
+                    let host_bits = max_align.min(max_span);
+                    let prefix_bits = (128 - host_bits) as u8;
+                    out.push(IpPrefix {
+                        addr: IpAddr::V6(Ipv6Addr::from(from)),
+                        bits: prefix_bits,
+                    });
+                    let span_end = if host_bits == 128 {
+                        u128::MAX
+                    } else {
+                        from + ((1u128 << host_bits) - 1)
+                    };
+                    if span_end == to {
+                        break;
+                    }
+                    from = span_end + 1;
                 }
-                from = span_end + 1;
-            },
+            }
         }
         out
     }
@@ -703,6 +708,15 @@ mod tests {
             true
         });
         assert_eq!(prefixes, vec!["192.168.0.0/23", "2409:8000::/20"]);
+    }
+
+    #[test]
+    fn reversed_ranges_contain_no_prefixes() {
+        for range in [IpRange::V4(1, 0), IpRange::V6(u128::MAX, 0)] {
+            assert!(range.prefixes().is_empty());
+        }
+        assert_eq!(IpRange::V4(u32::MAX, u32::MAX).prefixes().len(), 1);
+        assert_eq!(IpRange::V6(u128::MAX, u128::MAX).prefixes().len(), 1);
     }
 
     #[test]
