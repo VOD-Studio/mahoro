@@ -125,6 +125,7 @@ pub struct Tunnel {
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
     cache: Option<Arc<CacheStore>>,
+    selection: parking_lot::Mutex<()>,
     notes: Option<Arc<notes::Store>>,
     udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
     forwarding: OnceLock<Arc<ForwardingStatus>>,
@@ -208,6 +209,7 @@ impl Tunnel {
             resolver,
             dialer: RwLock::new(dialer),
             cache,
+            selection: parking_lot::Mutex::new(()),
             notes: None,
             udp_dispatcher: OnceLock::new(),
             forwarding: OnceLock::new(),
@@ -238,12 +240,14 @@ impl Tunnel {
     }
 
     /// Keeps queued ingress packets and their partitions through daemon reload.
-    pub fn inherit_udp_dispatcher(&self, previous: &Self) {
-        assert!(
-            self.udp_dispatcher
-                .set(previous.udp_dispatcher().clone())
-                .is_ok()
-        );
+    /// Repeating the same handoff is harmless. Never replace a live queue.
+    pub fn inherit_udp_dispatcher(&self, previous: &Self) -> Result<(), String> {
+        let previous = previous.udp_dispatcher();
+        let current = self.udp_dispatcher.get_or_init(|| Arc::clone(previous));
+        if !Arc::ptr_eq(current, previous) {
+            return Err("UDP dispatcher already initialized for another queue".into());
+        }
+        Ok(())
     }
 
     pub fn udp_dispatcher(&self) -> &Arc<UdpDispatcher> {
@@ -367,6 +371,7 @@ impl Tunnel {
         let group = self
             .get_proxy(group_name)
             .ok_or_else(|| format!("proxy group `{group_name}` not found"))?;
+        let _selection = self.selection.lock();
         group.select(proxy_name)?;
         self.persist_selection(group_name, proxy_name);
         Ok(())
@@ -381,8 +386,13 @@ impl Tunnel {
         let group = self
             .get_proxy(group_name)
             .ok_or_else(|| format!("proxy group `{group_name}` not found"))?;
-        let probe = group.select_with_probe(proxy_name, &self.dial_context())?;
-        self.persist_selection(group_name, proxy_name);
+        let probe = {
+            // A later choice must not reach disk before an earlier one. Probes run unlocked.
+            let _selection = self.selection.lock();
+            let probe = group.select_with_probe(proxy_name, &self.dial_context())?;
+            self.persist_selection(group_name, proxy_name);
+            probe
+        };
         if let Some(probe) = probe {
             // The check belongs to the daemon even if the control request disconnects.
             let _ = tokio::spawn(probe).await;

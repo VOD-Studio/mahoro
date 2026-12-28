@@ -18,6 +18,56 @@ use crate::stats::ConnectionManager;
 use crate::tunnel::Tunnel;
 
 #[tokio::test]
+async fn udp_handoff_is_idempotent_and_keeps_an_existing_queue_on_conflict() {
+    let config = crate::config::RawConfig::default();
+    let old = Tunnel::from_raw_config(&config, None).unwrap();
+    let new = Tunnel::from_raw_config(&config, None).unwrap();
+    new.inherit_udp_dispatcher(&old).unwrap();
+    new.inherit_udp_dispatcher(&old).unwrap();
+    assert!(Arc::ptr_eq(new.udp_dispatcher(), old.udp_dispatcher()));
+
+    let active = Tunnel::from_raw_config(&config, None).unwrap();
+    let queue = active.udp_dispatcher().clone();
+    assert!(active.inherit_udp_dispatcher(&old).is_err());
+    assert!(Arc::ptr_eq(active.udp_dispatcher(), &queue));
+}
+
+#[tokio::test]
+async fn concurrent_controller_and_direct_selections_persist_the_live_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cache = Arc::new(crate::cache::CacheStore::open(home.join("cache.db")).unwrap());
+    let config = crate::config::parse_and_validate_at(
+        b"profile: {store-selected: true}\nproxy-groups:\n  - {name: pick, type: select, proxies: [DIRECT, REJECT]}\n",
+        home,
+    )
+    .unwrap();
+    let tunnel = Tunnel::from_validated_config_at(
+        &config,
+        Some(cache.clone()),
+        ConnectionManager::new(),
+        home,
+    )
+    .unwrap();
+    let group = tunnel.get_proxy("pick").unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let barrier = std::sync::Barrier::new(2);
+    for _ in 0..16 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                runtime
+                    .block_on(tunnel.select_proxy_manually("pick", "REJECT"))
+                    .unwrap();
+            });
+            barrier.wait();
+            tunnel.select_proxy("pick", "DIRECT").unwrap();
+        });
+        assert_eq!(group.now().unwrap(), cache.selected_map().unwrap()["pick"]);
+    }
+}
+
+#[tokio::test]
 async fn reload_uses_current_targets_flags_and_counters_even_when_patterns_match() {
     use crate::config::parse_and_validate_at;
     use std::collections::HashMap;
