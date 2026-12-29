@@ -31,7 +31,7 @@ use crate::config::{
     compiled_module_to_raw_rewrites, compiled_module_to_raw_scripts, validate_scripts,
 };
 use crate::mitm::{TunnelUpstreamDialer, build_upstream_tls_connector};
-use crate::resource::http::fetch_cached_mitm_asset;
+use crate::resource::http::MitmAssetLoader;
 use crate::tunnel::Tunnel;
 
 /// [`ScriptStore`] implementation persisted in [`CacheStore`]'s isolated `script_store` table.
@@ -464,6 +464,17 @@ impl ScriptManager {
 /// Maximum size for a remotely fetched module or script file (8 MiB).
 const MAX_REMOTE_MITM_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 
+/// 一次装配内，配置脚本、模块和模块内的脚本共用同一下载策略。
+#[derive(Clone, Copy)]
+pub enum MitmAssetPolicy<'a> {
+    /// 冷启动只下载缺失或校验失败的资源，所有下载共用宿主给出的截止时间。
+    PreferCache { deadline: tokio::time::Instant },
+    /// 联网校验；网络失败时只允许使用来源和内容可验证的缓存。
+    Revalidate,
+    /// 指定 URL 必须重新下载，不发送条件请求，也不把旧文件当作刷新成功。
+    Refresh(&'a str),
+}
+
 /// Live status snapshot for one configured third-party module (used by `GET /mitm/modules`).
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleSummary {
@@ -548,7 +559,7 @@ pub struct ResolvedMitmBundle {
 /// Resolves enabled local and remote modules and scripts during live startup/reload.
 ///
 /// Remote modules and remote `script-path` URLs are fetched through Mahoro's provider
-/// HTTP client (`fetch_cached_mitm_asset`) into `home/modules/` and `home/scripts/` with
+/// HTTP client into `home/modules/` and `home/scripts/` with
 /// ETag caching, atomic file replacement, and mandatory `sha256` verification when pinned.
 pub async fn resolve_modules_and_scripts(
     home: &Path,
@@ -557,7 +568,14 @@ pub async fn resolve_modules_and_scripts(
     validated_scripts: &[ValidatedScriptRule],
     tunnel: &Arc<Tunnel>,
     cache: Option<&Arc<CacheStore>>,
+    policy: MitmAssetPolicy<'_>,
 ) -> Result<ResolvedMitmBundle, String> {
+    let assets = MitmAssetLoader {
+        tunnel,
+        raw,
+        cache,
+        policy,
+    };
     let mut mitm_insert: Vec<String> = Vec::new();
     let mut mitm_append: Vec<String> = Vec::new();
     let mut http_engine_hosts: Vec<String> = raw.http_engine.hostname.clone();
@@ -571,7 +589,7 @@ pub async fn resolve_modules_and_scripts(
     // First resolve native scripts (including any remote `script-path` URLs).
     let mut resolved_scripts: Vec<ResolvedScript> = Vec::new();
     for rule in validated_scripts {
-        let resolved = resolve_single_script(home, raw, tunnel, cache, rule, None).await?;
+        let resolved = resolve_single_script(home, &assets, rule, None).await?;
         resolved_scripts.push(resolved);
     }
 
@@ -629,17 +647,15 @@ pub async fn resolve_modules_and_scripts(
                 let cache_path = home
                     .join("modules")
                     .join(format!("{}.{ext}", sanitize_cache_stem(&module.name)));
-                let (bytes, actual_sha) = fetch_cached_mitm_asset(
-                    url,
-                    tunnel,
-                    raw,
-                    cache,
-                    &cache_path,
-                    sha256.as_deref(),
-                    MAX_REMOTE_MITM_ASSET_BYTES,
-                )
-                .await
-                .map_err(|e| format!("module {:?}: {e}", module.name))?;
+                let (bytes, actual_sha) = assets
+                    .fetch(
+                        url,
+                        &cache_path,
+                        sha256.as_deref(),
+                        MAX_REMOTE_MITM_ASSET_BYTES,
+                    )
+                    .await
+                    .map_err(|e| format!("module {:?}: {e}", module.name))?;
                 let content = String::from_utf8(bytes).map_err(|e| {
                     format!(
                         "module {:?}: remote payload is not valid UTF-8: {e}",
@@ -673,9 +689,7 @@ pub async fn resolve_modules_and_scripts(
 
         let mut mod_script_count = 0usize;
         for rule in &validated_mod_scripts {
-            let resolved =
-                resolve_single_script(home, raw, tunnel, cache, rule, Some(module.name.as_str()))
-                    .await?;
+            let resolved = resolve_single_script(home, &assets, rule, Some(&module.name)).await?;
             resolved_scripts.push(resolved);
             mod_script_count += 1;
         }
@@ -727,9 +741,7 @@ pub async fn resolve_modules_and_scripts(
 
 async fn resolve_single_script(
     home: &Path,
-    raw: &RawConfig,
-    tunnel: &Arc<Tunnel>,
-    cache: Option<&Arc<CacheStore>>,
+    assets: &MitmAssetLoader<'_>,
     rule: &ValidatedScriptRule,
     module: Option<&str>,
 ) -> Result<ResolvedScript, String> {
@@ -744,17 +756,15 @@ async fn resolve_single_script(
             let cache_path = home
                 .join("scripts")
                 .join(format!("{}.js", sanitize_cache_stem(&rule.name)));
-            let (bytes, _actual_sha) = fetch_cached_mitm_asset(
-                url,
-                tunnel,
-                raw,
-                cache,
-                &cache_path,
-                sha256.as_deref(),
-                MAX_REMOTE_MITM_ASSET_BYTES,
-            )
-            .await
-            .map_err(|e| format!("script {:?}: {e}", rule.name))?;
+            let (bytes, _) = assets
+                .fetch(
+                    url,
+                    &cache_path,
+                    sha256.as_deref(),
+                    MAX_REMOTE_MITM_ASSET_BYTES,
+                )
+                .await
+                .map_err(|e| format!("script {:?}: {e}", rule.name))?;
             let code = String::from_utf8(bytes).map_err(|e| {
                 format!(
                     "script {:?}: remote payload is not valid UTF-8: {e}",

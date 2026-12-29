@@ -14,7 +14,8 @@ use mahoro_core::mitm::{
 };
 #[cfg(feature = "mitm-script")]
 use mahoro_core::script::{
-    LifecycleEvent, ModuleFormat, ScriptManager, compile_module, resolve_modules_and_scripts,
+    LifecycleEvent, MitmAssetPolicy, ModuleFormat, ScriptManager, compile_module,
+    resolve_modules_and_scripts,
 };
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
@@ -464,6 +465,8 @@ impl MitmSlot {
             &config.scripts,
             #[cfg(feature = "mitm-script")]
             &config.modules,
+            #[cfg(feature = "mitm-script")]
+            MitmAssetPolicy::Revalidate,
             cache,
             tunnel,
             is_reload,
@@ -484,6 +487,7 @@ impl MitmSlot {
         validated_scripts: &[mahoro_core::config::ValidatedScriptRule],
         #[cfg(feature = "mitm-script")]
         validated_modules: &[mahoro_core::config::ValidatedModule],
+        #[cfg(feature = "mitm-script")] asset_policy: MitmAssetPolicy<'_>,
         cache: Option<Arc<CacheStore>>,
         tunnel: &Arc<Tunnel>,
         is_reload: bool,
@@ -502,6 +506,7 @@ impl MitmSlot {
                     validated_scripts,
                     tunnel,
                     cache.as_ref(),
+                    asset_policy,
                 )
                 .await?,
             )

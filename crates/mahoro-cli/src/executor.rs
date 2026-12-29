@@ -9,6 +9,8 @@ use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{RawConfig, RawTuicServer, ValidatedConfig};
 use mahoro_core::core_update::CoreUpdate;
+#[cfg(feature = "mitm-script")]
+use mahoro_core::script::MitmAssetPolicy;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 #[cfg(windows)]
@@ -403,23 +405,16 @@ impl Executor {
         let _config = self.lock_config().await.map_err(|error| (503, error))?;
         let current = self.current();
         let mut raw = (*current.raw).clone();
-        let Some(entry) = raw.modules.iter_mut().find(|m| m.name == name) else {
+        let Some(index) = raw.modules.iter().position(|m| m.name == name) else {
             return Err((404, format!("module {name:?} not found")));
         };
         if let Some(en) = enabled {
-            entry.enabled = en;
+            raw.modules[index].enabled = en;
         }
-        // On explicit refresh, drop the cached ETag so the remote origin is re-checked cleanly.
-        if refresh && let Some(url) = entry.url.as_deref() {
-            let _ = self.cache.set_etag_with_hash(
-                url,
-                &mahoro_core::cache::EtagWithHash {
-                    etag: String::new(),
-                    hash: [0u8; 32],
-                    updated_unix_secs: 0,
-                },
-            );
-        }
+        let policy = match raw.modules[index].url.as_deref() {
+            Some(url) if refresh => MitmAssetPolicy::Refresh(url),
+            _ => MitmAssetPolicy::Revalidate,
+        };
 
         let home = self.home.as_ref().as_path();
         let validated_mitm = mahoro_core::config::validate_mitm(&raw.mitm, Some(home))
@@ -456,6 +451,7 @@ impl Executor {
                 validated_capture.as_ref(),
                 &validated_scripts,
                 &validated_modules,
+                policy,
                 Some(self.cache.clone()),
                 &current.tunnel,
                 true,

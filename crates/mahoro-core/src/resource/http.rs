@@ -33,6 +33,8 @@ use super::{MAX_RESOURCE_BYTES, PROVIDER_LOAD_CONCURRENCY, ResourceFile};
 use crate::cache::EtagWithHash;
 use crate::config::RawConfig;
 use crate::inner;
+#[cfg(feature = "mitm-script")]
+use crate::script::MitmAssetPolicy;
 use crate::tunnel::Tunnel;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -554,146 +556,169 @@ pub(crate) async fn download_for_updater(
     }
 }
 
-/// Fetches a remote MITM module or script asset through Mahoro's provider HTTP client
-/// with ETag (`If-None-Match`), mandatory `sha256` verification when pinned, and atomic
-/// replacement at `cache_path`.
-///
-/// Returns `(bytes, sha256_hex)` on success. Rejects and NEVER writes to disk if
-/// `expected_sha256` does not match the fetched payload.
 #[cfg(feature = "mitm-script")]
-pub(crate) async fn fetch_cached_mitm_asset(
-    source_url: &str,
-    tunnel: &Arc<Tunnel>,
-    raw: &RawConfig,
-    cache: Option<&Arc<crate::cache::CacheStore>>,
-    cache_path: &Path,
-    expected_sha256: Option<&str>,
-    max_bytes: u64,
-) -> Result<(Vec<u8>, String), String> {
-    let url =
-        Url::parse(source_url).map_err(|error| format!("invalid URL {source_url:?}: {error}"))?;
-    if !supported(&url) {
-        return Err(format!(
-            "unsupported protocol scheme {:?} for {source_url:?}",
-            url.scheme()
-        ));
-    }
+pub(crate) struct MitmAssetLoader<'a> {
+    pub(crate) tunnel: &'a Arc<Tunnel>,
+    pub(crate) raw: &'a RawConfig,
+    pub(crate) cache: Option<&'a Arc<crate::cache::CacheStore>>,
+    pub(crate) policy: MitmAssetPolicy<'a>,
+}
 
-    let settings = HttpSettings::from(raw);
-    // The body readers stop at their limit. Probe one extra byte to distinguish an
-    // exact fit from a truncated module, including after gzip decompression.
-    let read_limit = max_bytes.saturating_add(1);
-    let read_cache = || {
-        let file = std::fs::File::open(cache_path).ok()?;
-        let mut bytes = Vec::new();
-        file.take(read_limit).read_to_end(&mut bytes).ok()?;
+#[cfg(feature = "mitm-script")]
+impl MitmAssetLoader<'_> {
+    pub(crate) async fn fetch(
+        &self,
+        source_url: &str,
+        cache_path: &Path,
+        expected_sha256: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, String), String> {
+        use tokio::time::Instant;
+
+        let url = Url::parse(source_url)
+            .map_err(|error| format!("invalid URL {source_url:?}: {error}"))?;
+        if !supported(&url) {
+            return Err(format!(
+                "unsupported protocol scheme {:?} for {source_url:?}",
+                url.scheme()
+            ));
+        }
+
+        let refresh =
+            matches!(self.policy, MitmAssetPolicy::Refresh(target) if target.trim() == source_url);
+        let entry = self
+            .cache
+            .filter(|_| !refresh)
+            .and_then(|c| c.get_etag_with_hash(source_url).ok().flatten());
+        let validator = entry
+            .as_ref()
+            .filter(|e| self.raw.etag_support && !e.etag.is_empty());
+        let read_cache = || read_mitm_asset(cache_path, max_bytes, expected_sha256, entry.as_ref());
+        let check_first =
+            validator.is_some() || matches!(self.policy, MitmAssetPolicy::PreferCache { .. });
+        let cached = if check_first {
+            read_cache().await
+        } else {
+            None
+        };
+        let mut deadline = Instant::now() + HTTP_TIMEOUT;
+        if let MitmAssetPolicy::PreferCache { deadline: end } = self.policy {
+            if let Some((bytes, hash)) = cached {
+                return Ok((bytes, hex::encode(hash)));
+            }
+            if end <= Instant::now() {
+                return Err(format!("fetch {source_url:?}: timed out"));
+            }
+            deadline = deadline.min(end);
+        }
+        let etag = validator
+            .filter(|e| cached.as_ref().is_some_and(|(_, hash)| *hash == e.hash))
+            .map(|e| e.etag.as_str());
+
+        // 多读一个字节，区分恰好达到上限与被截断的正文（包括 gzip 解压后）。
+        let request = HttpRequest {
+            url,
+            proxy: String::new(),
+            headers: HeaderMap::new(),
+            limit: Some(max_bytes.saturating_add(1)),
+            kind: RequestKind::Resource,
+        };
+        let fetched = tokio::time::timeout_at(
+            deadline,
+            request.fetch(
+                Some(self.tunnel),
+                &self.raw.global_ua,
+                &self.raw.tls.custom_certificates,
+                etag,
+                &|_| {},
+            ),
+        )
+        .await
+        .map_err(|_| "timed out".to_owned())
+        .and_then(|result| result);
+
+        let (bytes, etag) = match fetched {
+            Ok(Fetch::Content { bytes, etag }) => (bytes, etag),
+            Ok(Fetch::Unchanged) => {
+                let (bytes, hash) = cached.ok_or_else(|| {
+                    format!("fetch {source_url:?}: 304 Not Modified without local cache")
+                })?;
+                return Ok((bytes, hex::encode(hash)));
+            }
+            Err(err) => {
+                let fallback = if refresh || check_first {
+                    cached
+                } else {
+                    read_cache().await
+                };
+                if let Some((bytes, hash)) = fallback {
+                    eprintln!("asset fetch failed; using cached {}", cache_path.display());
+                    return Ok((bytes, hex::encode(hash)));
+                }
+                return Err(format!("fetch {source_url:?}: {err}"));
+            }
+        };
         if bytes.len() as u64 > max_bytes {
-            return None;
+            return Err(format!(
+                "fetch {source_url:?}: asset exceeds {max_bytes} bytes"
+            ));
         }
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        Some((bytes, hash))
-    };
-    let entry = cache
-        .filter(|_| settings.use_etag)
-        .and_then(|c| c.get_etag_with_hash(source_url).ok().flatten())
-        .filter(|entry| !entry.etag.is_empty());
-    let cached = entry.as_ref().and_then(|_| read_cache());
-    let etag = entry.as_ref().and_then(|entry| {
-        cached
-            .as_ref()
-            .filter(|(_, hash)| *hash == entry.hash)
-            .map(|_| entry.etag.as_str())
-    });
-
-    let request = HttpRequest {
-        url,
-        proxy: String::new(),
-        headers: HeaderMap::new(),
-        limit: Some(read_limit),
-        kind: RequestKind::Resource,
-    };
-
-    let fetched = tokio::time::timeout(
-        HTTP_TIMEOUT,
-        request.fetch(
-            Some(tunnel),
-            &settings.agent,
-            &settings.tls_certificates,
-            etag,
-            &|_| {},
-        ),
-    )
-    .await
-    .map_err(|_| format!("fetch {source_url:?}: timed out"));
-
-    match fetched {
-        Ok(Ok(Fetch::Unchanged)) => {
-            let (bytes, hash) = cached.ok_or_else(|| {
-                format!("fetch {source_url:?}: 304 Not Modified without local cache")
-            })?;
-            let actual = hex::encode(hash);
-            verify_sha256(source_url, &actual, expected_sha256)?;
-            Ok((bytes, actual))
-        }
-        Ok(Ok(Fetch::Content {
-            bytes,
-            etag: new_etag,
-        })) => {
-            if bytes.len() as u64 > max_bytes {
-                return Err(format!(
-                    "fetch {source_url:?}: asset exceeds {max_bytes} bytes"
-                ));
-            }
-            let hash: [u8; 32] = Sha256::digest(&bytes).into();
-            let actual = hex::encode(hash);
-            // Verify integrity pin BEFORE touching the cache file on disk.
-            verify_sha256(source_url, &actual, expected_sha256)?;
-            let path = cache_path.to_owned();
-            let (temporary, bytes) = tokio::task::spawn_blocking(move || {
-                stage_asset(&path, &bytes).map(|temporary| (temporary, bytes))
-            })
-            .await
-            .map_err(|error| error.to_string())??;
-            temporary
-                .persist(cache_path)
-                .map_err(|error| format!("persist {}: {error}", cache_path.display()))?;
-            if let Some(c) = cache
-                && !new_etag.is_empty()
-            {
-                let now = u64::try_from(Timestamp::now().as_seconds()).unwrap_or(0);
-                if let Err(error) = c.set_etag_with_hash(
-                    source_url,
-                    &EtagWithHash {
-                        etag: new_etag,
-                        hash,
-                        updated_unix_secs: now,
-                    },
-                ) {
-                    eprintln!(
-                        "cache asset validator for {}: {error}",
-                        cache_path.display()
-                    );
-                }
-            }
-            Ok((bytes, actual))
-        }
-        Ok(Err(err)) | Err(err) => {
-            // Fall back to existing cached copy ONLY if present and passes sha256 pin.
-            let fallback = if entry.is_some() {
-                cached
-            } else {
-                read_cache()
+        let actual = hex::encode(hash);
+        verify_sha256(source_url, &actual, expected_sha256)?;
+        let path = cache_path.to_owned();
+        let (temporary, bytes) = tokio::task::spawn_blocking(move || {
+            stage_asset(&path, &bytes).map(|temporary| (temporary, bytes))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        temporary
+            .persist(cache_path)
+            .map_err(|error| format!("persist {}: {error}", cache_path.display()))?;
+        // ETag 只控制条件请求；没有 ETag 时也要记住 URL 与内容的对应关系。
+        if let Some(cache) = self.cache {
+            let metadata = EtagWithHash {
+                etag,
+                hash,
+                updated_unix_secs: u64::try_from(Timestamp::now().as_seconds()).unwrap_or(0),
             };
-            if let Some((bytes, hash)) = fallback {
-                let actual = hex::encode(hash);
-                if verify_sha256(source_url, &actual, expected_sha256).is_ok() {
-                    eprintln!("asset fetch failed; using cached {}", cache_path.display());
-                    return Ok((bytes, actual));
-                }
+            if let Err(error) = cache.set_etag_with_hash(source_url, &metadata) {
+                eprintln!(
+                    "cache asset validator for {}: {error}",
+                    cache_path.display()
+                );
             }
-            Err(format!("fetch {source_url:?}: {err}"))
         }
+        Ok((bytes, actual))
     }
+}
+
+#[cfg(feature = "mitm-script")]
+async fn read_mitm_asset(
+    path: &Path,
+    max_bytes: u64,
+    pin: Option<&str>,
+    entry: Option<&EtagWithHash>,
+) -> Option<(Vec<u8>, [u8; 32])> {
+    // 缓存文件按名称存放，换源或同名冲突时不能执行另一来源的脚本。
+    let expected = match pin {
+        Some(pin) => <[u8; 32] as hex::FromHex>::from_hex(pin).ok()?,
+        None => entry?.hash,
+    };
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > max_bytes || Sha256::digest(&bytes)[..] != expected {
+            return None;
+        }
+        Some((bytes, expected))
+    })
+    .await
+    .ok()?
 }
 
 #[cfg(feature = "mitm-script")]
@@ -1363,6 +1388,119 @@ mod asset_tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
+    async fn expired_startup_only_uses_matching_source_or_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset.js");
+        let cache = Arc::new(crate::cache::CacheStore::open(dir.path().join("cache.db")).unwrap());
+        let raw = RawConfig {
+            etag_support: false,
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset.js", listener.local_addr().unwrap());
+        let other = format!("{url}?source=other");
+        let assets = MitmAssetLoader {
+            tunnel: &tunnel,
+            raw: &raw,
+            cache: Some(&cache),
+            policy: MitmAssetPolicy::PreferCache {
+                deadline: tokio::time::Instant::now(),
+            },
+        };
+        std::fs::write(&path, b"good").unwrap();
+        let hash = Sha256::digest(b"good").into();
+        cache
+            .set_etag_with_hash(
+                &url,
+                &EtagWithHash {
+                    hash,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(assets.fetch(&url, &path, None, 4).await.unwrap().0, b"good");
+        let pin = hex::encode(hash);
+        assert_eq!(
+            assets.fetch(&other, &path, Some(&pin), 4).await.unwrap().0,
+            b"good"
+        );
+        assert!(
+            assets
+                .fetch(&other, &path, None, 4)
+                .await
+                .unwrap_err()
+                .contains("timed out")
+        );
+        assert!(assets.fetch(&url, &path, None, 3).await.is_err());
+        std::fs::write(&path, b"edit").unwrap();
+        assert!(assets.fetch(&url, &path, None, 4).await.is_err());
+        assert!(assets.fetch(&url, &path, Some(&pin), 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_preserves_validator_and_never_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset.js");
+        let cache = Arc::new(crate::cache::CacheStore::open(dir.path().join("cache.db")).unwrap());
+        let raw = RawConfig {
+            etag_support: true,
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset.js", listener.local_addr().unwrap());
+        let other = format!("{url}?source=other");
+        let assets = MitmAssetLoader {
+            tunnel: &tunnel,
+            raw: &raw,
+            cache: Some(&cache),
+            policy: MitmAssetPolicy::Refresh(&url),
+        };
+        let old = EtagWithHash {
+            hash: Sha256::digest(b"good").into(),
+            etag: "\"v1\"".to_owned(),
+            updated_unix_secs: 42,
+        };
+        std::fs::write(&path, b"good").unwrap();
+        cache.set_etag_with_hash(&url, &old).unwrap();
+        let serve = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("if-none-match:"));
+                }
+                socket
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        assert!(
+            assets
+                .fetch(&url, &path, None, 4)
+                .await
+                .unwrap_err()
+                .contains("503")
+        );
+        assert_eq!(cache.get_etag_with_hash(&url).unwrap(), Some(old));
+        assert_eq!(std::fs::read(&path).unwrap(), b"good");
+        assert!(
+            assets
+                .fetch(&other, &path, None, 4)
+                .await
+                .unwrap_err()
+                .contains("503")
+        );
+        serve.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn asset_limit_applies_to_downloads_revalidation_and_offline_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("asset.js");
@@ -1374,8 +1512,13 @@ mod asset_tests {
         let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/asset.js", listener.local_addr().unwrap());
-        let get =
-            |limit| fetch_cached_mitm_asset(&url, &tunnel, &raw, Some(&cache), &path, None, limit);
+        let assets = MitmAssetLoader {
+            tunnel: &tunnel,
+            raw: &raw,
+            cache: Some(&cache),
+            policy: MitmAssetPolicy::Revalidate,
+        };
+        let get = |limit| assets.fetch(&url, &path, None, limit);
         let serve = tokio::spawn(async move {
             for (status, body, conditional) in [
                 ("200 OK", "good", false),
