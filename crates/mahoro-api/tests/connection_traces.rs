@@ -229,6 +229,7 @@ impl ProxyAdapter for FixedPeerAdapter {
             Ok(TrackedDatagram {
                 socket: Box::new(LoopbackDatagram { socket, target }),
                 destination: target,
+                destination_is_resolved: true,
                 direct_ip_preference: None,
                 chain: vec![self.name.clone()],
                 provider_chain: vec![String::new()],
@@ -570,6 +571,8 @@ rules:
         .iter()
         .find(|c| c["rulePayload"] == "chain.test")
         .expect("live tracked connection");
+    assert_eq!(live_conn["metadata"]["remoteDestination"], "127.0.0.1");
+    assert_eq!(live_conn["metadata"]["destinationIP"], "");
     let conn_id = live_conn["id"].as_str().unwrap().to_owned();
 
     let (status, live_trace) = api_request(
@@ -840,6 +843,147 @@ rules:
     assert_eq!(after["retained_flows"], 0);
     assert_eq!(after["total_bytes"], 0);
     assert!(after["expired_flows"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn fakeip_connections_report_the_dial_target_without_an_ip_rule() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dns = spawn_udp_dns_server(std::net::Ipv4Addr::LOCALHOST).await;
+        let tcp = spawn_tcp_echo().await;
+        let udp = spawn_udp_echo().await;
+        let yaml = format!(
+            "find-process-mode: 'off'
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver: ['udp://{dns}']
+proxies: [{{name: local, type: direct}}]
+proxy-groups: [{{name: pick, type: select, proxies: [local]}}]
+rules: ['MATCH,pick']"
+        );
+        let cfg = parse_and_validate(yaml.as_bytes()).unwrap();
+        let tunnel = Tunnel::from_validated_config(&cfg, None, ConnectionManager::new()).unwrap();
+        let router = Controller::new(TestRuntime::new(cfg.raw, tunnel.clone())).router();
+        let fake = tunnel
+            .resolver()
+            .resolve_ip("target.test")
+            .await
+            .unwrap()
+            .ips[0];
+        assert!(tunnel.resolver().is_fakeip(fake));
+        let target = |network, port| Metadata {
+            network,
+            inbound_type: InboundType::Tun,
+            dst_ip: Some(fake),
+            dst_port: port,
+            ..Default::default()
+        };
+        let (mut client, server) = tokio::io::duplex(64);
+        let t = tunnel.clone();
+        let tcp_meta = target(Network::Tcp, tcp.port());
+        let relay = tokio::spawn(async move { t.handle_tcp(server, tcp_meta).await });
+        client.write_u8(7).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 7);
+
+        let first = UdpPacket {
+            target: SocksAddr::from_socket_addr(SocketAddr::new(fake, udp.port())),
+            payload: vec![8],
+            reply: (),
+            resolver: tunnel.resolver().clone(),
+        };
+        let udp_meta = target(Network::Udp, udp.port());
+        let (tx, mut rx) = mpsc::channel(1);
+        let (reply, mut replies) = mpsc::channel(1);
+        let session = tokio::spawn(async move {
+            tunnel
+                .handle_udp(
+                    udp_meta,
+                    first,
+                    &mut rx,
+                    UdpSessionLifetime::Ingress,
+                    |_| {},
+                    move |_, _, payload| {
+                        let result = reply.try_send(payload);
+                        async move { result.map_err(io::Error::other) }
+                    },
+                )
+                .await
+        });
+        assert_eq!(replies.recv().await.unwrap(), [8]);
+        let (status, snapshot) =
+            api_request(&router, Method::GET, "/connections", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let connections = snapshot["connections"].as_array().unwrap();
+        assert_eq!(connections.len(), 2);
+        for connection in connections {
+            let meta = &connection["metadata"];
+            assert_eq!(meta["host"], "target.test");
+            assert_eq!(meta["dnsMode"], "fake-ip");
+            assert_eq!(meta["destinationIP"], "127.0.0.1");
+            assert_eq!(connection["chains"], json!(["local", "pick"]));
+        }
+        drop((client, tx));
+        relay.await.unwrap().unwrap();
+        session.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_domain_via_proxy_separates_the_resolved_target_from_the_relay() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let target = std::net::Ipv4Addr::new(192, 0, 2, 7);
+        let dns = spawn_udp_dns_server(target).await;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let yaml = format!(
+            "find-process-mode: 'off'
+dns: {{enable: true, ipv6: false, nameserver: ['udp://{dns}']}}
+proxies:
+  - {{name: relay, type: ss, server: 127.0.0.1, port: {port}, udp: true, cipher: aes-128-gcm, password: test}}
+rules: ['MATCH,relay']"
+        );
+        let cfg = parse_and_validate(yaml.as_bytes()).unwrap();
+        let stats = ConnectionManager::new();
+        let tunnel = Tunnel::from_validated_config(&cfg, None, stats.clone()).unwrap();
+        let meta = Metadata {
+            network: Network::Udp,
+            inbound_type: InboundType::Socks5,
+            host: "target.test".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let first = UdpPacket {
+            target: SocksAddr::Domain(meta.host.clone(), meta.dst_port),
+            payload: vec![7],
+            reply: (),
+            resolver: tunnel.resolver().clone(),
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        let session = tokio::spawn(async move {
+            tunnel
+                .handle_udp(
+                    meta,
+                    first,
+                    &mut rx,
+                    UdpSessionLifetime::Ingress,
+                    |_| {},
+                    |_, _, _| async { Ok(()) },
+                )
+                .await
+        });
+        relay.recv_from(&mut [0; 256]).await.unwrap();
+        let info = stats.snapshot().connections.pop().unwrap();
+        assert_eq!(info.metadata.dst_ip, Some(target.into()));
+        assert_eq!(info.metadata.remote_dst, "127.0.0.1");
+        drop(tx);
+        session.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

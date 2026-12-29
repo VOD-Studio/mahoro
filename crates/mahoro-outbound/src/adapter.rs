@@ -889,9 +889,20 @@ pub struct TrackedStream {
     pub stream: BoxedStream,
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
+    /// 只由实际拨号的叶子设置，不能在连接建立后重新选择代理组成员。
+    pub peer_is_destination: bool,
 }
 
 impl TrackedStream {
+    pub fn record_destination(&self, metadata: &mut Metadata) -> Option<IpAddr> {
+        let peer = self.stream.as_ref().remote_ip()?;
+        metadata.remote_dst = peer.to_string();
+        if self.peer_is_destination && !peer.is_unspecified() {
+            metadata.dst_ip.get_or_insert(peer.to_canonical());
+        }
+        Some(peer)
+    }
+
     pub fn append(&mut self, adapter: &(impl ProxyAdapter + ?Sized)) {
         if tracking_details() {
             self.chain.push(adapter.name().to_owned());
@@ -1041,6 +1052,8 @@ pub async fn resolve_direct_udp_target(
 pub struct TrackedDatagram {
     pub socket: Box<dyn DatagramSocket>,
     pub destination: SocketAddr,
+    /// 本地 DNS 劫持和丢弃型出站可用占位地址收发，不能把它展示为目标。
+    pub destination_is_resolved: bool,
     pub direct_ip_preference: Option<DirectIpPreference>,
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
@@ -1048,6 +1061,15 @@ pub struct TrackedDatagram {
 }
 
 impl TrackedDatagram {
+    pub fn record_destination(&mut self, metadata: &mut Metadata) {
+        metadata.remote_dst = std::mem::take(&mut self.remote_destination);
+        if self.destination_is_resolved {
+            metadata
+                .dst_ip
+                .get_or_insert(self.destination.ip().to_canonical());
+        }
+    }
+
     pub(crate) fn new(
         adapter: &impl ProxyAdapter,
         socket: Box<dyn DatagramSocket>,
@@ -1058,6 +1080,8 @@ impl TrackedDatagram {
         Self {
             socket,
             destination,
+            destination_is_resolved: adapter.proxy_type() != ProxyType::Dns
+                && !destination.ip().is_unspecified(),
             direct_ip_preference,
             chain: display_chain(adapter.name()),
             provider_chain: provider_chain(adapter.provider_name()),
@@ -1317,6 +1341,7 @@ pub trait ProxyAdapter: Send + Sync {
                 stream,
                 chain: display_chain(self.name()),
                 provider_chain: provider_chain(self.provider_name()),
+                peer_is_destination: self.is_l3_protocol(metadata),
             })
         })
     }

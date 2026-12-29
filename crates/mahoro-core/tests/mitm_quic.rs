@@ -121,6 +121,7 @@ impl ProxyAdapter for CountingUdpAdapter {
             Ok(TrackedDatagram {
                 socket: Box::new(LoopbackForwardSocket { socket, sink }),
                 destination: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                destination_is_resolved: true,
                 direct_ip_preference: None,
                 chain: vec![name],
                 provider_chain: vec![String::new()],

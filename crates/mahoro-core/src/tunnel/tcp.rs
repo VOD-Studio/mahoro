@@ -416,10 +416,8 @@ impl Tunnel {
             }
         };
         let relay_prefix = prefix.unwrap_or_default();
+        dial.record_destination(metadata);
         let mut outbound = dial.stream;
-        if let Some(ip) = outbound.as_ref().remote_ip() {
-            metadata.remote_dst = ip.to_string();
-        }
         if let Some(guard) = trace_guard.as_ref() {
             guard.mark_tracker_attached(&dial.chain);
         }

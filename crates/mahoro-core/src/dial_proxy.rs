@@ -376,11 +376,8 @@ impl ConnectionManager {
         mut metadata: Metadata,
         route: Option<MatchOutcome>,
     ) -> BoxedStream {
-        let peer = dial.stream.as_ref().remote_ip();
+        let peer = dial.record_destination(&mut metadata);
         let pending_handshake = dial.stream.as_ref().needs_handshake();
-        if let Some(ip) = peer {
-            metadata.remote_dst = ip.to_string();
-        }
         let tracker = self.register_outbound(metadata, dial.chain, dial.provider_chain, route);
         let close = Arc::new(Notify::new());
         let read_close = Box::pin(close.clone().notified_owned());
@@ -401,11 +398,11 @@ impl ConnectionManager {
 
     pub(crate) fn track_datagram(
         self: &Arc<Self>,
-        dial: TrackedDatagram,
+        mut dial: TrackedDatagram,
         mut metadata: Metadata,
         route: Option<MatchOutcome>,
     ) -> Box<dyn DatagramSocket> {
-        metadata.remote_dst = dial.remote_destination;
+        dial.record_destination(&mut metadata);
         let tracker = self.register_outbound(metadata, dial.chain, dial.provider_chain, route);
         let close = Arc::new(Notify::new());
         let signal = close.clone();
@@ -591,6 +588,7 @@ mod tests {
         let mut stream = runtime.stats.track_stream(
             TrackedStream {
                 stream: Box::new(client),
+                peer_is_destination: false,
                 chain: vec!["upstream".into()],
                 provider_chain: Vec::new(),
             },

@@ -88,6 +88,23 @@ async fn internal_rules_reach_hosts_and_explicit_proxy_while_business_is_suspend
     .unwrap();
 }
 
+#[tokio::test]
+async fn local_udp_handlers_do_not_publish_placeholder_destinations() {
+    let tunnel = tunnel(
+        "proxies: [{name: local-dns, type: dns}]\nrules: ['DOMAIN,dns.test,local-dns', 'MATCH,REJECT']",
+    );
+    let cancel = CancellationToken::new();
+    for host in ["dns.test", "discard.test"] {
+        let (socket, _) = dial_inner_udp(&tunnel, host, 53, "", &cancel)
+            .await
+            .unwrap();
+        let info = tunnel.stats().snapshot().connections.pop().unwrap();
+        assert_eq!(info.metadata.host, host);
+        assert_eq!(info.metadata.dst_ip, None);
+        drop(socket);
+    }
+}
+
 async fn cancelled(tunnel: &Tunnel, token: &CancellationToken, network: Network, host: &str) {
     let error = match network {
         Network::Tcp => dial_inner_tcp(tunnel, host, 443, "", token).await.err(),

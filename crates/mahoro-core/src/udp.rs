@@ -363,7 +363,7 @@ impl Tunnel {
                 return Err(error);
             }
         };
-        let outbound = match self
+        let mut outbound = match self
             .dial_udp_route(metadata, &matched, &first.resolver, trace_guard.as_ref())
             .await
         {
@@ -383,7 +383,7 @@ impl Tunnel {
         };
         let destination = outbound.destination;
         let direct_ip_preference = outbound.direct_ip_preference;
-        metadata.remote_dst = outbound.remote_destination;
+        outbound.record_destination(metadata);
         if let Some(guard) = trace_guard.as_ref() {
             guard.mark_tracker_attached(&outbound.chain);
         }
