@@ -534,6 +534,7 @@ impl RawDomainSet {
             sorted_edges: false,
         };
         ds.init_index();
+        ds.sorted_edges = ds.edges_are_sorted();
         ds
     }
 }
@@ -855,6 +856,12 @@ impl DomainSet {
         }
     }
 
+    /// 未压缩 MRS 匹配树的精确长度，供缓存直接预留目标空间。
+    #[must_use]
+    pub fn binary_len(&self) -> usize {
+        1 + 3 * 8 + 8 * (self.leaves.len() + self.label_bitmap.len()) + self.labels.len()
+    }
+
     /// Serializes this [`DomainSet`] in mihomo's exact MRSv1 binary format (`domain_set_bin.go`).
     pub fn write_bin<W: Write>(&self, w: &mut W) -> Result<(), DomainError> {
         w.write_all(&[1u8])?;
@@ -933,31 +940,36 @@ impl DomainSet {
         samples.push(self.label_bitmap.len().saturating_sub(1) as u32);
         self.select_samples = samples.into_boxed_slice();
 
-        // Precompute first-edge bm_idx for top BFS nodes and verify sorted edges in one pass.
         let cached_nodes = total_ones.min(FAST_NODE_CACHE_LIMIT);
         let mut node_bm_start = Vec::with_capacity(cached_nodes);
-        let mut sorted = true;
-        let mut bm_idx = 0usize;
-        let mut node_id = 0usize;
-        let total_bits = self.labels.len() + total_ones;
-        while node_id < total_ones && bm_idx < total_bits {
-            if node_id < cached_nodes {
-                node_bm_start.push(bm_idx as u32);
-            }
-            let end_bm = self.next_one_bit(bm_idx);
-            let degree = end_bm - bm_idx;
-            if sorted && degree > 1 {
-                let start = bm_idx - node_id;
-                let edges = &self.labels[start..start + degree];
-                if !edges.windows(2).all(|w| w[0] < w[1]) {
-                    sorted = false;
-                }
-            }
-            bm_idx = end_bm + 1;
-            node_id += 1;
+        let mut bm_idx = 0;
+        for _ in 0..cached_nodes {
+            node_bm_start.push(bm_idx as u32);
+            bm_idx = self.next_one_bit(bm_idx) + 1;
         }
         self.node_bm_start = node_bm_start.into_boxed_slice();
-        self.sorted_edges = sorted;
+    }
+
+    // LOUDS 里相邻的两个 0 才是同一节点的两条边。按字跳过无分支的长链，保留跨字的相邻边。
+    fn edges_are_sorted(&self) -> bool {
+        let mut previous = 1;
+        for (index, &word) in self.label_bitmap.iter().enumerate() {
+            let mut pairs = !(word | (word << 1) | previous);
+            previous = word >> 63;
+            while pairs != 0 {
+                let bit = pairs.trailing_zeros();
+                let ones = self.ranks[index] + (word & ((1 << bit) - 1)).count_ones();
+                let edge = index * 64 + bit as usize - ones as usize;
+                if edge >= self.labels.len() {
+                    return true; // 末字补零。
+                }
+                if self.labels[edge - 1] >= self.labels[edge] {
+                    return false;
+                }
+                pairs &= pairs - 1;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1108,21 +1120,28 @@ fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
         return Err(DomainError::InvalidStructure);
     }
     let mut pending = 1usize;
-    for index in 0..bits {
-        if get_bit(bitmap, index) {
-            pending -= 1;
-            if pending == 0 {
-                return if index == bits - 1 {
-                    Ok(())
-                } else {
-                    Err(DomainError::InvalidStructure)
-                };
+    for (index, &word) in bitmap[..words].iter().enumerate() {
+        let width = (bits - 64 * index).min(64);
+        let ends = word.count_ones() as usize;
+        // 整个字的结束标记也用不完当前队列时，不可能在字中间提前闭合。
+        if pending > ends {
+            pending = pending + width - 2 * ends;
+            continue;
+        }
+        for bit in 0..width {
+            if word & (1 << bit) == 0 {
+                pending += 1;
+            } else {
+                pending -= 1;
+                if pending == 0 && 64 * index + bit + 1 != bits {
+                    return Err(DomainError::InvalidStructure);
+                }
             }
-        } else {
-            pending += 1;
         }
     }
-    Err(DomainError::InvalidStructure)
+    (pending == 0)
+        .then_some(())
+        .ok_or(DomainError::InvalidStructure)
 }
 
 fn validate_domain(domain: &str) -> Result<(), DomainError> {
@@ -1268,9 +1287,11 @@ fn build_domain_set(buf: Vec<u8>, mut spans: Vec<(u32, u32)>) -> Option<DomainSe
         ranks: Vec::new(),
         select_samples: Box::new([]),
         node_bm_start: Box::new([]),
-        sorted_edges: false,
+        // 构建前已按完整反向键排序，同一前缀的边严格递增。
+        sorted_edges: true,
     };
     ds.init_index();
+    debug_assert!(ds.edges_are_sorted());
     Some(ds)
 }
 
@@ -1470,6 +1491,29 @@ mod tests {
                 Err(super::DomainError::InvalidStructure)
             ));
         }
+    }
+
+    #[test]
+    fn domain_layout_checks_early_closure_across_a_whole_word_of_edges() {
+        // 64 个边、65 个节点；中途队列耗尽后即使末尾的置位总数正确也不能接受。
+        assert!(super::check_node_layout(&[0, u64::MAX, 1], 64).is_ok());
+        assert!(super::check_node_layout(&[2, u64::MAX, 0], 64).is_err());
+        assert!(super::check_node_layout(&[0, u64::MAX, 0], 64).is_err());
+    }
+
+    #[test]
+    fn unsorted_siblings_across_bitmap_words_still_match() {
+        // 根节点有 65 条边，只有横跨第 63、64 位的两个相邻标签逆序。
+        let mut labels = (b'-'..=b'm').collect::<Vec<_>>();
+        labels.swap(63, 64);
+        let set = super::RawDomainSet {
+            leaves: vec![u64::MAX - 1, 3],
+            label_bitmap: vec![0, u64::MAX - 1, 7],
+            labels,
+        }
+        .finalize();
+        assert!(set.has("l") && set.has("m"));
+        assert!(!set.has("n"));
     }
 
     #[test]
