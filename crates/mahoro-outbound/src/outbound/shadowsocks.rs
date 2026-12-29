@@ -578,12 +578,13 @@ impl DatagramSocket for ShadowsocksDatagram {
                 }
                 ShadowsocksUdpCipher::Plain => unpack_shadowsocks_datagram(buffer, 0..size)?,
             };
-            let source = source
-                .to_socket_addr()
-                .or(self.domain_source_fallback)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
-                })?;
+            if let Some(initial) = self.domain_source_fallback {
+                return Ok((payload_len, source.sing_udp_source(initial)?));
+            }
+            // SSR accepts only binary IP sources.
+            let source = source.to_socket_addr().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
+            })?;
             Ok((
                 payload_len,
                 SocketAddr::new(source.ip().to_canonical(), source.port()),
@@ -684,7 +685,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     Box::new(ShadowsocksDatagram {
                         relay,
                         cipher,
-                        // Mihomo uses the first resolved target for a reply from a domain.
+                        // Only native Shadowsocks uses sing's packet reader.
                         domain_source_fallback: (self.proxy_type == ProxyType::Shadowsocks)
                             .then_some(target),
                     })
@@ -701,5 +702,74 @@ impl ProxyAdapter for ShadowsocksAdapter {
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use mahoro_common::metadata::Network;
+    use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
+    use mahoro_net::dialer::Dialer;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_reply_source_uses_only_the_configured_shadowsocks_relay() -> io::Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
+        let adapter = ShadowsocksAdapter::new(
+            "peer".into(),
+            "127.0.0.1".into(),
+            peer.local_addr()?.port(),
+            "none",
+            "local",
+            true,
+        )
+        .unwrap();
+        let context = DialContext::new(
+            Arc::new(Dialer::default()),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        );
+        let first = SocketAddr::from(([127, 0, 0, 1], 53));
+        let second = SocketAddr::from(([127, 0, 0, 2], 5353));
+        let target = Metadata {
+            network: Network::Udp,
+            dst_ip: Some(first.ip()),
+            dst_port: first.port(),
+            ..Default::default()
+        };
+        let association = adapter.dial_datagram(&target, &context).await?;
+        let socket = association.socket;
+        let mut buf = [0; 128];
+        let deadline = Duration::from_secs(2);
+        socket.send_to(b"a", first).await?;
+        let (_, relay) = timeout(deadline, peer.recv_from(&mut buf)).await??;
+        socket.send_to(b"b", second).await?;
+        let (_, reused) = timeout(deadline, peer.recv_from(&mut buf)).await??;
+        assert_eq!(reused, relay);
+
+        let mut frame = SocksAddr::Domain(second.ip().to_string(), second.port()).to_bytes()?;
+        frame.extend_from_slice(b"other");
+        other.send_to(&frame, relay).await?;
+        frame.truncate(frame.len() - 5);
+        frame.extend_from_slice(b"valid");
+        peer.send_to(&frame, relay).await?;
+        let (size, source) = timeout(deadline, socket.recv_from(&mut buf)).await??;
+        assert_eq!(source, second);
+        assert_eq!(&buf[..size], b"valid");
+
+        peer.send_to(b"\x03\x09short", relay).await?;
+        assert_eq!(
+            timeout(deadline, socket.recv_from(&mut buf))
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
     }
 }

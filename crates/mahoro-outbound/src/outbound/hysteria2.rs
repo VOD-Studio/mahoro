@@ -8,7 +8,6 @@ use std::time::Duration;
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::DnsResolver;
 use mahoro_tls::client::{EchSource, TlsClientOptions};
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::hysteria2::{Association, Obfuscation, Session};
@@ -412,7 +411,7 @@ impl ProxyAdapter for Hysteria2 {
                 self,
                 Box::new(OutboundDatagram {
                     association,
-                    resolver: context.resolver.clone(),
+                    initial: destination,
                 }),
                 destination,
                 None,
@@ -424,7 +423,7 @@ impl ProxyAdapter for Hysteria2 {
 
 struct OutboundDatagram {
     association: Association,
-    resolver: Arc<DnsResolver>,
+    initial: SocketAddr,
 }
 
 impl DatagramSocket for OutboundDatagram {
@@ -446,21 +445,7 @@ impl DatagramSocket for OutboundDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let (payload, address) = self.association.recv_from().await?;
-            let source = match address {
-                SocksAddr::Domain(host, dst_port) => {
-                    resolve_udp_target(
-                        &self.resolver,
-                        &Metadata {
-                            host,
-                            dst_port,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                }
-                SocksAddr::Ipv4(ip, port) => (ip, port).into(),
-                SocksAddr::Ipv6(ip, port) => (ip, port).into(),
-            };
+            let source = address.sing_udp_source(self.initial)?;
             let copied = buffer.len().min(payload.len());
             buffer[..copied].copy_from_slice(&payload[..copied]);
             Ok((copied, source))

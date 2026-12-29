@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::sync::Mutex;
 
 use crate::{
-    packet_stream::{PacketFrame, PacketMode, PacketReader, PacketWriter},
+    packet_stream::{PacketMode, PacketReader, PacketWriter},
     socks5::SocksAddr,
 };
 
@@ -56,6 +56,7 @@ impl UotVersion {
 }
 
 pub struct UotClient<IO> {
+    initial: SocketAddr,
     reader: Mutex<PacketReader<ReadHalf<IO>>>,
     writer: Mutex<PacketWriter<WriteHalf<IO>>>,
 }
@@ -74,6 +75,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
         }
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
+            initial,
             reader: Mutex::new(PacketReader::new(reader)),
             writer: Mutex::new(PacketWriter::new(writer)),
         })
@@ -97,34 +99,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
     }
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.reader.lock().await.receive(output, decode).await
+        let (size, source) = self
+            .reader
+            .lock()
+            .await
+            .receive(output, |data| PacketMode::UOT.decode(data))
+            .await?;
+        Ok((size, source.sing_udp_source(self.initial)?))
     }
-}
-
-fn decode(buffer: &[u8]) -> io::Result<Option<PacketFrame<'_>>> {
-    let Some(&family) = buffer.first() else {
-        return Ok(None);
-    };
-    if family > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid UDP-over-TCP source address",
-        ));
-    }
-    let Some(PacketFrame::Datagram {
-        source,
-        payload,
-        frame_len,
-    }) = PacketMode::UOT.decode(buffer)?
-    else {
-        return Ok(None);
-    };
-    let source = source.to_socket_addr().expect("UDP-over-TCP IP source");
-    Ok(Some(PacketFrame::Datagram {
-        source,
-        payload,
-        frame_len,
-    }))
 }
 
 #[cfg(test)]
@@ -154,6 +136,46 @@ mod tests {
             assert_eq!(sent.unwrap(), 1);
             read.unwrap();
             assert_eq!(wire, expected, "cancelled after {split} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_reply_source_handles_split_domains_and_rejects_invalid_addresses() {
+        let initial = "127.0.0.1:53".parse().unwrap();
+        for version in [UotVersion::Legacy, UotVersion::V2] {
+            let (stream, mut peer) = tokio::io::duplex(256);
+            let socket = UotClient::connect(stream, version, initial).await.unwrap();
+            let mut output = [0; 8];
+            peer.write_all(b"\x02\x09127.").await.unwrap();
+            assert!(socket.recv_from(&mut output).now_or_never().is_none());
+            peer.write_all(
+                b"0.0.2\x00\x36\x00\x01a\
+                             \x02\x0areply.test\x00\x37\x00\x01b\
+                             \x00\x7f\x00\x00\x02\x00\x36\x00\x01c",
+            )
+            .await
+            .unwrap();
+            let other = "127.0.0.2:54".parse().unwrap();
+            for (source, byte) in [(other, b'a'), (initial, b'b'), (other, b'c')] {
+                assert_eq!(socket.recv_from(&mut output).await.unwrap(), (1, source));
+                assert_eq!(output[0], byte);
+            }
+        }
+        for invalid in [
+            &b"\x03"[..],
+            b"\x02\x01\xff\x00\x35\x00\x00",
+            b"\x02\x00\x00\x35\x00\x00",
+        ] {
+            let (stream, mut peer) = tokio::io::duplex(64);
+            let socket = UotClient::connect(stream, UotVersion::Legacy, initial)
+                .await
+                .unwrap();
+            peer.write_all(invalid).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(
+                socket.recv_from(&mut [0; 8]).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
     }
 
