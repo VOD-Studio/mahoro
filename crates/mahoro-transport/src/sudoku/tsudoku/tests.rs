@@ -335,7 +335,7 @@ async fn native_udp_quic_carries_tcp_and_udp_round_trip() {
     let dial_udp: UdpDialFn = Arc::new(move || {
         Box::pin(async move {
             let sock = UdpSocket::bind("127.0.0.1:0").await?;
-            Ok((sock, server_addr))
+            Ok(super::UdpCarrier::Direct(sock, server_addr))
         })
     });
 

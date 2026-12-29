@@ -1,6 +1,6 @@
 //! Native UDP (obfuscated QUIC) transport for Sudoku v2 (`tsudoku`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use mahoro_net::datagram_queue::{DatagramQueue, wildcard_addr};
 use mahoro_tls::quic::{tsudoku_client_config, tsudoku_server_config};
 use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -23,6 +24,7 @@ use quinn_jls::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
+use tokio_util::sync::PollSender;
 
 use crate::shadowquic::CongestionOptions;
 use crate::socks5::SocksAddr;
@@ -372,8 +374,14 @@ async fn serve_quic_stream<F, Fut>(
     }
 }
 
+/// A native UDP carrier is bound to a single Sudoku server for its lifetime.
+pub enum UdpCarrier {
+    Direct(UdpSocket, SocketAddr),
+    Routed(DatagramQueue),
+}
+
 struct UdpClientState {
-    udp: UdpSocket,
+    udp: UdpCarrier,
     server: SocketAddr,
     hello: Vec<u8>,
     packets: Arc<Packets>,
@@ -395,8 +403,17 @@ impl fmt::Debug for UdpClientSocket {
 
 impl AsyncUdpSocket for UdpClientSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        let routed = match &self.state.udp {
+            UdpCarrier::Direct(..) => None,
+            UdpCarrier::Routed(queue) => Some(RoutedSender {
+                sender: Mutex::new(PollSender::new(queue.sender())),
+                fragments: VecDeque::new(),
+                pending: None,
+            }),
+        };
         Box::pin(UdpClientSender {
             state: self.state.clone(),
+            routed,
         })
     }
 
@@ -410,21 +427,30 @@ impl AsyncUdpSocket for UdpClientSocket {
             return Poll::Ready(Ok(0));
         };
         for _ in 0..32 {
-            let mut rb = ReadBuf::new(&mut self.recv_buf);
-            let res = ready!(self.state.udp.poll_recv_from(cx, &mut rb));
-            match res {
-                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => continue,
-                Err(err) => return Poll::Ready(Err(err)),
-                Ok(_) => {}
-            }
-            let n = rb.filled().len();
+            let mut routed;
+            let packet = match &self.state.udp {
+                UdpCarrier::Direct(socket, _) => {
+                    let mut rb = ReadBuf::new(&mut self.recv_buf);
+                    match ready!(socket.poll_recv_from(cx, &mut rb)) {
+                        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => continue,
+                        Err(err) => return Poll::Ready(Err(err)),
+                        Ok(_) => {}
+                    }
+                    let n = rb.filled().len();
+                    &mut self.recv_buf[..n]
+                }
+                UdpCarrier::Routed(queue) => {
+                    routed = ready!(queue.poll_recv_packet(cx))?;
+                    routed.as_mut_slice()
+                }
+            };
             if !self.state.ready.load(Ordering::Acquire) {
-                if self.state.finish.finish(&self.recv_buf[..n]).is_ok() {
+                if self.state.finish.finish(packet).is_ok() {
                     self.state.ready.store(true, Ordering::Release);
                 }
                 continue;
             }
-            if let Some(msg) = self.state.packets.decode(&mut self.recv_buf[..n])
+            if let Some(msg) = self.state.packets.decode(packet)
                 && !msg.is_empty()
                 && msg.len() <= output.len()
             {
@@ -442,12 +468,22 @@ impl AsyncUdpSocket for UdpClientSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.state.udp.local_addr()
+        match &self.state.udp {
+            UdpCarrier::Direct(socket, _) => socket.local_addr(),
+            UdpCarrier::Routed(_) => Ok(wildcard_addr(self.state.server)),
+        }
     }
 }
 
 struct UdpClientSender {
     state: Arc<UdpClientState>,
+    routed: Option<RoutedSender>,
+}
+
+struct RoutedSender {
+    sender: Mutex<PollSender<Vec<u8>>>,
+    fragments: VecDeque<Vec<u8>>,
+    pending: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for UdpClientSender {
@@ -461,18 +497,51 @@ impl UdpSender for UdpClientSender {
     fn poll_send(
         self: Pin<&mut Self>,
         transmit: &Transmit<'_>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.state.ready.load(Ordering::Acquire) {
-            let _ = self
-                .state
-                .udp
-                .try_send_to(&self.state.hello, self.state.server);
+        let this = self.get_mut();
+        let state = &this.state;
+        if let UdpCarrier::Direct(socket, _) = &state.udp {
+            if !state.ready.load(Ordering::Acquire) {
+                let _ = socket.try_send_to(&state.hello, state.server);
+            }
+            state.packets.encode(transmit.contents, |pkt| {
+                let _ = socket.try_send_to(pkt, state.server);
+                Ok(())
+            })?;
+            return Poll::Ready(Ok(()));
         }
-        let _ = self.state.packets.encode(transmit.contents, |pkt| {
-            let _ = self.state.udp.try_send_to(pkt, self.state.server);
-            Ok(())
-        });
+
+        // A single QUIC transmit can require a hello and multiple datagrams.
+        // Resume the same encoded fragments after queue backpressure.
+        let relay = this.routed.as_mut().expect("routed Sudoku sender");
+        if relay.pending.as_deref() != Some(transmit.contents) {
+            relay.pending = None;
+            relay.fragments.clear();
+            if !state.ready.load(Ordering::Acquire) {
+                relay.fragments.push_back(state.hello.clone());
+            }
+            state.packets.encode(transmit.contents, |pkt| {
+                relay.fragments.push_back(pkt.to_vec());
+                Ok(())
+            })?;
+        }
+        let sender = relay.sender.get_mut().expect("routed Sudoku writer lock");
+        while !relay.fragments.is_empty() {
+            match sender.poll_reserve(cx) {
+                Poll::Pending => {
+                    relay
+                        .pending
+                        .get_or_insert_with(|| transmit.contents.to_vec());
+                    return Poll::Pending;
+                }
+                Poll::Ready(result) => result.map_err(|_| io::ErrorKind::BrokenPipe)?,
+            }
+            sender
+                .send_item(relay.fragments.pop_front().unwrap())
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        }
+        relay.pending = None;
         Poll::Ready(Ok(()))
     }
 
@@ -481,19 +550,32 @@ impl UdpSender for UdpClientSender {
     }
 }
 
+// The keepalive holds a Quinn connection clone, so it must not outlive the
+// pool and its last open stream, even if the peer never closes the connection.
+struct KeepAlive {
+    open: Arc<AtomicI32>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Shared client-side QUIC connection over Sudoku v2 native UDP.
 pub struct QuicClientConn {
     conn: Connection,
     _endpoint: Endpoint,
-    open: Arc<AtomicI32>,
+    keep_alive: Arc<KeepAlive>,
 }
 
 impl QuicClientConn {
-    pub async fn dial(
-        hs: &session::Client,
-        udp: UdpSocket,
-        server: SocketAddr,
-    ) -> io::Result<Arc<Self>> {
+    pub async fn dial(hs: &session::Client, udp: UdpCarrier) -> io::Result<Arc<Self>> {
+        let (server, recv_buf) = match &udp {
+            UdpCarrier::Direct(_, peer) => (*peer, vec![0u8; UDP_RECV_BUF]),
+            UdpCarrier::Routed(queue) => (queue.peer(), Vec::new()),
+        };
         let server = normalize_addr(server);
         let (hello, packets, finish) = hs.packet_hello()?;
         let client_cfg = build_client_config(packets.clone())?;
@@ -505,10 +587,7 @@ impl QuicClientConn {
             finish,
             ready: AtomicBool::new(false),
         });
-        let socket = UdpClientSocket {
-            state,
-            recv_buf: vec![0u8; UDP_RECV_BUF],
-        };
+        let socket = UdpClientSocket { state, recv_buf };
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
@@ -524,7 +603,7 @@ impl QuicClientConn {
         let open = Arc::new(AtomicI32::new(0));
         let keep_conn = conn.clone();
         let keep_open = open.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 let mut r = [0u8; 8];
                 let _ = getrandom::fill(&mut r);
@@ -545,7 +624,7 @@ impl QuicClientConn {
         Ok(Arc::new(Self {
             conn,
             _endpoint: endpoint,
-            open,
+            keep_alive: Arc::new(KeepAlive { open, task }),
         }))
     }
 
@@ -562,8 +641,8 @@ impl QuicClientConn {
         header.push(KIND_STREAM);
         header.extend_from_slice(socks_addr);
         let (send, recv) = self.open_stream(&header).await?;
-        let counter = self.open.clone();
-        counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.keep_alive.clone();
+        counter.open.fetch_add(1, Ordering::Relaxed);
         Ok(QuicStreamConn::new(
             send,
             recv,
@@ -574,8 +653,8 @@ impl QuicClientConn {
 
     pub async fn open_udp(&self) -> io::Result<QuicDatagrams> {
         let (send, recv) = self.open_stream(&[KIND_DATAGRAM]).await?;
-        let counter = self.open.clone();
-        counter.fetch_add(1, Ordering::Relaxed);
+        let counter = self.keep_alive.clone();
+        counter.open.fetch_add(1, Ordering::Relaxed);
         Ok(QuicDatagrams::new(
             send,
             recv,
@@ -609,7 +688,7 @@ pub struct QuicStreamConn {
     recv: RecvStream,
     remote: SocketAddr,
     fin_sent: bool,
-    open_counter: Option<Arc<AtomicI32>>,
+    open_counter: Option<Arc<KeepAlive>>,
 }
 
 impl QuicStreamConn {
@@ -617,7 +696,7 @@ impl QuicStreamConn {
         send: SendStream,
         recv: RecvStream,
         remote: SocketAddr,
-        open_counter: Option<Arc<AtomicI32>>,
+        open_counter: Option<Arc<KeepAlive>>,
     ) -> Self {
         Self {
             send,
@@ -640,7 +719,7 @@ impl Drop for QuicStreamConn {
             let _ = self.send.reset(0u32.into());
         }
         if let Some(counter) = self.open_counter.take() {
-            counter.fetch_sub(1, Ordering::Relaxed);
+            counter.open.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -682,7 +761,7 @@ pub struct QuicDatagrams {
     recv: tokio::sync::Mutex<RecvStream>,
     writer: Arc<QuicDatagramWriter>,
     remote: SocketAddr,
-    open_counter: Option<Arc<AtomicI32>>,
+    open_counter: Option<Arc<KeepAlive>>,
 }
 
 struct QuicDatagramWriter {
@@ -701,7 +780,7 @@ impl QuicDatagrams {
         mut send: SendStream,
         recv: RecvStream,
         remote: SocketAddr,
-        open_counter: Option<Arc<AtomicI32>>,
+        open_counter: Option<Arc<KeepAlive>>,
     ) -> Self {
         let writer = Arc::new(QuicDatagramWriter {
             state: Mutex::new(DgramWriteState {
@@ -817,7 +896,7 @@ impl QuicDatagrams {
             let _ = recv.stop(0u32.into());
         }
         if let Some(counter) = self.open_counter.take() {
-            counter.fetch_sub(1, Ordering::Relaxed);
+            counter.open.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
