@@ -174,6 +174,7 @@ impl Tunnel {
             cache,
             TunnelContinuity::New(ConnectionManager::new()),
             Path::new("."),
+            &mut |_| {},
         )
         .map_err(|error| error.to_string())
     }
@@ -195,6 +196,27 @@ impl Tunnel {
     ) -> Result<Arc<Self>, String> {
         Self::from_validated_config_at_with_diagnostic(config, cache, stats, home)
             .map_err(|error| error.to_string())
+    }
+
+    /// 同步报告冷启动各阶段的起点，不传配置内容，调用者负责计时。
+    #[cfg(feature = "embed")]
+    pub fn from_validated_config_at_observed(
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
+        stats: Arc<ConnectionManager>,
+        home: &Path,
+        begin: &mut dyn FnMut(&'static str),
+    ) -> Result<Arc<Self>, String> {
+        Self::build(
+            &config.raw,
+            config.rules.clone(),
+            Some(config),
+            cache,
+            TunnelContinuity::New(stats),
+            home,
+            begin,
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Builds routing tables with typed configuration diagnostics for compatibility dispatch.
@@ -247,6 +269,7 @@ impl Tunnel {
             cache,
             continuity,
             home,
+            &mut |_| {},
         )
     }
 
@@ -278,6 +301,7 @@ impl Tunnel {
         cache: Option<Arc<CacheStore>>,
         continuity: TunnelContinuity<'_>,
         home: &Path,
+        begin: &mut dyn FnMut(&'static str),
     ) -> Result<Arc<Self>, ConfigError> {
         let sub_rules = validated.map(|config| &config.sub_rules);
         let mode = raw.mode;
@@ -306,6 +330,7 @@ impl Tunnel {
             _ => None,
         };
         let mut stderr = |message: String| eprintln!("{message}");
+        begin("proxy_graph");
         let (registry, warn, validation_only): (_, &mut dyn FnMut(String), _) = match continuity {
             TunnelContinuity::ConfigTest {
                 proxies,
@@ -324,6 +349,7 @@ impl Tunnel {
                 false,
             ),
         };
+        begin("geo");
         let geo_rules = GeoRuleLists::from_rules(
             rules
                 .iter()
@@ -331,7 +357,8 @@ impl Tunnel {
         );
         let geo = Arc::new(GeoRuntime::new(raw, home, &geo_rules)?);
 
-        let mut rule_providers = RuleProviders::new();
+        begin("rule_definitions");
+        let mut rule_providers = RuleProviders::with_capacity(raw.rule_providers.len());
         let rule_provider_updates = watch::Sender::new(());
         for (name, definition) in &raw.rule_providers {
             #[cfg(feature = "embed")]
@@ -354,6 +381,7 @@ impl Tunnel {
             )?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
+        begin("dns");
         let hosts = crate::hosts_config::parse_hosts(raw, &mut *warn)?;
         // Keep the same diagnostic priority for primary, fallback, policy,
         // proxy, direct and bootstrap resolvers as config.parseDNS.
@@ -451,6 +479,7 @@ impl Tunnel {
             DnsResolver::new_system_default(dns)
         };
         let resolver = Arc::new(resolver);
+        begin("routing");
         let mut tunnel = Self::with_registry(
             mode,
             resolver,

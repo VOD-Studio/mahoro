@@ -151,6 +151,7 @@ impl ConfigTest {
                 validation_only,
             },
             home,
+            &mut |_| {},
         )
     }
 }
