@@ -91,8 +91,12 @@ struct GroupMembers {
 
 impl GroupMembers {
     fn fixed(proxies: Vec<Arc<dyn ProxyAdapter>>) -> Self {
+        Self::from_snapshot(proxies.into())
+    }
+
+    fn from_snapshot(configured: ProxySnapshot) -> Self {
         Self {
-            configured: proxies.into(),
+            configured,
             sources: Vec::new(),
             static_activity: None,
             include: Arc::default(),
@@ -1169,10 +1173,11 @@ impl GroupPlan {
         }
         default_proxies.extend(self.names().map(|name| registry[name].clone()));
         if !default_proxies.is_empty() {
+            let default_proxies: ProxySnapshot = default_proxies.into();
             compatible.insert(
                 "default".to_owned(),
                 CompatibleGroup {
-                    proxies: Arc::from(default_proxies.clone()),
+                    proxies: default_proxies.clone(),
                     test_url: String::new(),
                     expected_status: Vec::new(),
                     interval: None,
@@ -1182,12 +1187,12 @@ impl GroupPlan {
                 },
             );
             if !registry.contains_key("GLOBAL") {
-                let global = SelectorGroup::new(
+                let global = SelectorGroup::with_members(
                     "GLOBAL".to_owned(),
-                    default_proxies,
+                    GroupMembers::from_snapshot(default_proxies),
                     saved_selected.get("GLOBAL").map(String::as_str),
                     GroupMeta::default(),
-                )?;
+                );
                 registry.insert("GLOBAL".to_owned(), Arc::new(global));
             }
         }
@@ -1223,6 +1228,7 @@ impl PlannedGroup {
         let configured: ProxySnapshot = self
             .proxies
             .iter()
+            .chain(self.included.iter())
             .map(|member| lookup(member))
             .collect::<Result<_, _>>()?;
         let sources = self
@@ -1255,7 +1261,8 @@ impl PlannedGroup {
         };
         let automatic = !matches!(self.kind, Kind::Select(_));
         let mut static_activity = None;
-        if !configured.is_empty() {
+        let has_static = !configured.is_empty();
+        if has_static {
             let activity = Arc::new(ProviderActivity::default());
             let interval = self
                 .interval
@@ -1291,7 +1298,7 @@ impl PlannedGroup {
                 .then(|| Box::new(chain::Chain::new(self.timeout))),
             failures: automatic.then(|| {
                 let mut sources = self.sources.clone();
-                if !self.proxies.is_empty() {
+                if has_static {
                     sources.push(name.clone());
                 }
                 Arc::new(DialFailures::new(sources, self.timeout, self.max_failures))
@@ -1363,7 +1370,54 @@ mod tests {
         BalanceStrategy, FallbackGroup, GroupMeta, LoadBalanceGroup, SelectorGroup,
         build_proxy_groups,
     };
-    use crate::outbound::{DirectAdapter, RejectAdapter};
+    use crate::outbound::{DirectAdapter, RejectAdapter, parse_proxy};
+
+    #[test]
+    fn repeated_filters_preserve_explicit_members_multiplicity_and_selection() {
+        let mut registry: IndexMap<String, Arc<dyn ProxyAdapter>> = IndexMap::new();
+        registry.insert("DIRECT".into(), Arc::new(DirectAdapter::new()));
+        for name in ["node-b", "node-a"] {
+            let proxy = parse_proxy(&IndexMap::from([
+                ("name".into(), DynValue::String(name.into())),
+                ("type".into(), DynValue::String("direct".into())),
+            ]))
+            .unwrap();
+            registry.insert(name.into(), proxy);
+        }
+        let group = |name: &str, kind: &str, include: bool| {
+            IndexMap::from([
+                ("name".into(), DynValue::String(name.into())),
+                ("type".into(), DynValue::String(kind.into())),
+                ("include-all-proxies".into(), DynValue::Bool(include)),
+                ("filter".into(), DynValue::String("^node-`-a$".into())),
+            ])
+        };
+        let mut first = group("first", "select", true);
+        let mut manual = group("manual", "select", false);
+        for definition in [&mut first, &mut manual] {
+            definition.insert(
+                "proxies".into(),
+                DynValue::Seq(vec![DynValue::String("DIRECT".into())]),
+            );
+        }
+        let saved = HashMap::from([("first".into(), "node-b".into())]);
+        build_proxy_groups(
+            &[first, group("auto", "fallback", true), manual],
+            &mut registry,
+            &saved,
+        )
+        .unwrap();
+        assert_eq!(
+            registry["first"].all().unwrap(),
+            ["DIRECT", "node-a", "node-a", "node-b"]
+        );
+        assert_eq!(registry["first"].now().as_deref(), Some("node-b"));
+        assert_eq!(
+            registry["auto"].all().unwrap(),
+            ["node-a", "node-a", "node-b"]
+        );
+        assert_eq!(registry["manual"].all().unwrap(), ["DIRECT"]);
+    }
 
     #[test]
     fn selector_fallback_load_balance_and_nested_builder() {
