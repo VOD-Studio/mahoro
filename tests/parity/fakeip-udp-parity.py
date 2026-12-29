@@ -11,6 +11,7 @@ import socket
 import socketserver
 import struct
 import tempfile
+import threading
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
@@ -45,7 +46,7 @@ def lease(listen, host, kind):
     return str(ipaddress.ip_address(records[0][-1]))
 
 
-def config_for(upstream, plain, mixed, listen):
+def listener_config(upstream, plain, mixed, listen):
     return f"""
 socks-port: {plain}
 mixed-port: {mixed}
@@ -62,12 +63,75 @@ dns:
   use-system-hosts: false
   nameserver: [{LOOPBACK}:{upstream}]
   default-nameserver: [{LOOPBACK}:{upstream}]
-rules:
+"""
+
+
+def config_for(upstream, plain, mixed, listen):
+    return listener_config(upstream, plain, mixed, listen) + """rules:
   - DOMAIN,echo.test,DIRECT
   - DOMAIN,echo6.test,DIRECT
   - DOMAIN,echo6-new.test,DIRECT
   - MATCH,REJECT
 """
+
+
+def verify_boundaries(binary, upstream):
+    # Record the SOCKS5 envelopes locally; never send to a broadcast address.
+    ctl, plain, mixed, listen = socks["free_ports"](4)
+    with ExitStack() as stack:
+        relay = socks["start_client"](stack)
+        proxy = socketserver.ThreadingTCPServer((LOOPBACK, 0), socks["RelayControl"])
+        proxy.relay_port = relay.getsockname()[1]
+        proxy.retire_control = threading.Event()
+        port = stack.enter_context(socks["serving"](proxy))
+        stack.callback(proxy.retire_control.set)
+        config = listener_config(upstream, plain, mixed, listen) + f"""proxies:
+{socks["socks_node"]("record", port)}rules:
+  - MATCH,record
+"""
+        stack.enter_context(socks["daemon"](binary, config, ctl, mixed))
+        v4 = lease(listen, "echo.test", 1)
+        v6 = lease(listen, "echo6.test", 28)
+        cases = [
+            ("198.18.0.1", "198.18.0.1"),
+            ("198.18.255.255", "198.18.255.255"),
+            (v4, LOOPBACK),
+            ("198.18.0.5", None),
+            ("198.19.0.1", "198.19.0.1"),
+            ("fd00:198:18::1", "fd00:198:18::1"),
+            ("fd00:198:18::ffff:ffff", "fd00:198:18::ffff:ffff"),
+            (v6, "::1"),
+            ("fd00:198:18::5", None),
+            ("fd00:198:19::1", "fd00:198:19::1"),
+        ]
+        active = socks["start_client"](stack)
+        header = b"\0\0\0"
+        warmup = header + target("192.0.2.1", 4321) + b"warmup"
+        active.sendto(warmup, (LOOPBACK, plain))
+        packet, source = relay.recvfrom(65535)
+        assert packet == warmup, packet
+        missing = []
+        for address, expected in cases:
+            fresh = socks["start_client"](stack)
+            for client, phase in [(fresh, "initial"), (active, "subsequent")]:
+                payload = f"{phase} {address}".encode()
+                request = header + target(address, 4321) + payload
+                client.sendto(request, (LOOPBACK, plain))
+                relay.settimeout(0.25 if expected is None else 0.4)
+                try:
+                    packet, peer = relay.recvfrom(65535)
+                except TimeoutError:
+                    if expected is not None:
+                        missing.append((phase, address))
+                    elif client is fresh:
+                        connection(ctl, fresh, wanted=False)
+                    continue
+                assert expected is not None, (phase, address, packet)
+                assert packet == header + target(expected, 4321) + payload, (phase, address, packet)
+                if client is active:
+                    assert peer == source, (phase, address, peer)
+        assert not missing, (binary, "missing UDP targets", missing)
+    print(f"{binary}: initial and subsequent IPv4/IPv6 FakeIP pool boundary parity passed")
 
 
 def verify(binary, upstream, echo, echo6):
@@ -217,6 +281,7 @@ def main():
             echo6 = None
         for binary in (args.original, args.build):
             if binary:
+                verify_boundaries(str(Path(binary).resolve()), upstream)
                 verify(str(Path(binary).resolve()), upstream, echo, echo6)
                 verify_reload(str(Path(binary).resolve()), upstream, echo, echo6)
                 verify_persistence(str(Path(binary).resolve()), upstream, echo, echo6)
