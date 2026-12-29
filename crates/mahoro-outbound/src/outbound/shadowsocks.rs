@@ -9,7 +9,6 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::IpFamily;
 use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
@@ -24,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 use super::{
     DatagramRelay, JlsTransport, SimpleObfsOptions, StreamTls, TlsPlugin, dial_server_stream,
     dial_server_transport, get_bool, get_str, kcptun, metadata_to_socks_addr, parse_jls_plugin,
-    parse_restls_plugin, parse_shadow_tls_plugin, shadowsocks_plugin,
+    parse_restls_plugin, parse_shadow_tls_plugin, resolve_proxy_peer, shadowsocks_plugin,
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
@@ -638,18 +637,14 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     Box::new(UotClient::connect(stream, version, target).await?)
                 }
                 ShadowsocksUdpTransport::Datagram => {
-                    let ip = ctx
-                        .resolver
-                        .resolve_proxy_host(&self.server, None)
-                        .await
-                        .map_err(io::Error::other)?
-                        .choose_ip(IpFamily::V4)
-                        .ok_or_else(|| {
-                            io::Error::other("Shadowsocks UDP relay server did not resolve")
-                        })?;
-                    let relay =
-                        DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx)
-                            .await?;
+                    let peer = resolve_proxy_peer(
+                        &self.server,
+                        self.port,
+                        ctx.ip_preference,
+                        &ctx.resolver,
+                    )
+                    .await?;
+                    let relay = DatagramRelay::bind(peer, ctx).await?;
                     let auth = self.ssr_auth.as_ref().filter(|auth| auth.has_udp_auth());
                     let cipher = match (&self.cipher, auth) {
                         (ShadowsocksCipher::Stream(cipher), Some(auth)) => {

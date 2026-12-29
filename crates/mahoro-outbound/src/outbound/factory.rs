@@ -10,8 +10,7 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::socks5::Socks5User;
 
-use super::config::plain_tls_opts;
-use super::direct::DirectConfig;
+use super::config::{NetworkOptions, plain_tls_opts};
 #[cfg(feature = "proto-easytier")]
 use super::easytier;
 use super::http::parse_http_connect_headers;
@@ -35,15 +34,15 @@ use super::{
     mieru, rematch, shadowquic, sing_mux, snell, sudoku, trusttunnel, tuic,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram,
+    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    RematchTarget, TrackedDatagram,
 };
 
 #[derive(Default, PartialEq, Eq)]
 struct ProxyDialOptions {
     multipath: bool,
     fast_open: bool,
-    ip_preference: DirectIpPreference,
+    network: NetworkOptions,
 }
 
 struct ConfiguredProxy {
@@ -79,16 +78,17 @@ impl ConfiguredProxy {
             Some(upstream) => context.via_proxy(upstream),
             None => context.clone(),
         };
-        context.ip_preference = self.options.ip_preference;
+        context.ip_preference = self.options.network.ip_preference;
         // Only the proxy opening the physical socket supplies its socket options.
-        if self.upstream.is_none() && (self.options.multipath || self.options.fast_open) {
-            context.dialer = Arc::new(
-                context
-                    .dialer
-                    .as_ref()
-                    .clone()
-                    .with_tcp_options(self.options.multipath, self.options.fast_open),
-            );
+        if self.upstream.is_none()
+            && (self.options.network.has_socket_options()
+                || self.options.multipath
+                || self.options.fast_open)
+        {
+            let socket = Arc::make_mut(&mut context.dialer).default_options_mut();
+            self.options.network.apply(socket);
+            socket.multipath |= self.options.multipath;
+            socket.fast_open |= self.options.fast_open;
         }
         context
     }
@@ -453,22 +453,7 @@ fn parse_base_proxy(
         return Err(format!("{proxy_type} outbound is unavailable"));
     }
     if proxy_type == "direct" {
-        let string = |key| {
-            decoder
-                .get_string_opt(key)
-                .map_err(|error| error.to_string())
-        };
-        let config = DirectConfig {
-            interface: string("interface-name")?.filter(|value| !value.is_empty()),
-            routing_mark: decoder
-                .get_i64_opt("routing-mark")
-                .map_err(|error| error.to_string())?
-                .map(|mark| mark as u32)
-                .filter(|mark| *mark != 0),
-            ip_preference: DirectIpPreference::from_config(
-                &string("ip-version")?.unwrap_or_default(),
-            ),
-        };
+        let config = NetworkOptions::decode(&decoder)?;
         let adapter = DirectAdapter::with_config(name, ProxyType::Direct, config);
         return Ok(ConfiguredProxy::wrap(Arc::new(adapter), None, options));
     }
@@ -487,11 +472,7 @@ fn parse_base_proxy(
         proxy_type.as_str(),
         "http" | "socks5" | "snell" | "ss" | "ssr" | "trojan" | "vless" | "vmess"
     ) {
-        let family = decoder
-            .get_string_opt("ip-version")
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        options.ip_preference = DirectIpPreference::from_config(&family);
+        options.network = NetworkOptions::decode(&decoder)?;
     }
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "anytls" => Arc::new(anytls::AnyTlsAdapter::from_config(

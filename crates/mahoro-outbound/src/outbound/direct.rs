@@ -15,11 +15,11 @@ use mahoro_transport::mkcp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 
+use super::config::NetworkOptions;
 use super::resolve_target_addrs;
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    OwnedDatagram, ProxyAdapter, ProxyType, RawDatagram, TrackedDatagram, UdpResolution,
-    with_pending_handshake, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, OwnedDatagram, ProxyAdapter,
+    ProxyType, RawDatagram, TrackedDatagram, UdpResolution, with_pending_handshake, with_remote_ip,
 };
 
 /// Direct outbound (`DIRECT`).
@@ -27,16 +27,9 @@ use crate::adapter::{
 pub struct DirectAdapter {
     name: String,
     kind: ProxyType,
-    config: DirectConfig,
+    config: NetworkOptions,
     delays: DelayStore,
     loopback: Option<LoopbackDetector>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct DirectConfig {
-    pub(super) interface: Option<String>,
-    pub(super) routing_mark: Option<u32>,
-    pub(super) ip_preference: DirectIpPreference,
 }
 
 impl DirectAdapter {
@@ -45,7 +38,7 @@ impl DirectAdapter {
         Self::with_config(
             "DIRECT".to_owned(),
             ProxyType::Direct,
-            DirectConfig::default(),
+            NetworkOptions::default(),
         )
     }
 
@@ -53,11 +46,11 @@ impl DirectAdapter {
         Self::with_config(
             "COMPATIBLE".to_owned(),
             ProxyType::Compatible,
-            DirectConfig::default(),
+            NetworkOptions::default(),
         )
     }
 
-    pub(super) fn with_config(name: String, kind: ProxyType, config: DirectConfig) -> Self {
+    pub(super) fn with_config(name: String, kind: ProxyType, config: NetworkOptions) -> Self {
         Self {
             name,
             kind,
@@ -69,19 +62,16 @@ impl DirectAdapter {
 
     fn socket_options(&self, ctx: &DialContext, skip_interface: bool) -> Option<DialOptions> {
         let defaults = ctx.dialer.default_options();
-        if self.config.interface.is_none()
-            && self.config.routing_mark.is_none()
+        if !self.config.has_socket_options()
             && !(skip_interface && defaults.interface_name.is_some())
         {
             return None;
         }
         let mut options = defaults.clone();
-        options.routing_mark = self.config.routing_mark.or(options.routing_mark);
-        options.interface_name = if skip_interface {
-            None
-        } else {
-            self.config.interface.clone().or(options.interface_name)
-        };
+        self.config.apply(&mut options);
+        if skip_interface {
+            options.interface_name = None;
+        }
         Some(options)
     }
 
@@ -466,6 +456,7 @@ impl ProxyAdapter for DirectAdapter {
 
 #[tokio::test]
 async fn direct_udp_preserves_final_addresses_but_not_rule_lookups() {
+    use crate::adapter::DirectIpPreference;
     use mahoro_common::constant::DnsMode;
     use mahoro_common::metadata::ScopedIpv6;
     use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};

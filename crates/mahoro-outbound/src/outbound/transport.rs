@@ -98,7 +98,9 @@ pub(super) async fn resolve_proxy_peer(
     preference: DirectIpPreference,
     resolver: &DnsResolver,
 ) -> io::Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if preference.only().is_none()
+        && let Ok(ip) = host.parse::<IpAddr>()
+    {
         return Ok(SocketAddr::new(ip.to_canonical(), port));
     }
     resolver
@@ -395,15 +397,29 @@ pub(super) async fn dial_server_with_alpn(
     require_h2_alpn: bool,
     ctx: &DialContext,
 ) -> io::Result<ServerTransport> {
-    let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
-        stream
-    } else {
-        let addrs = resolve_proxy_addrs(server, port, None, &ctx.resolver).await?;
-        let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
-        ctx.capture_brutal_socket(&tcp);
-        Box::new(tcp)
-    };
+    let tcp = connect_server(server, port, ctx).await?;
     wrap_server_tls(tcp, server, tls, require_h2_alpn, ctx).await
+}
+
+pub(super) async fn connect_server(
+    server: &str,
+    port: u16,
+    ctx: &DialContext,
+) -> io::Result<BoxedStream> {
+    if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
+        return Ok(stream);
+    }
+    let addrs = resolve_proxy_addrs(server, port, ctx.ip_preference.only(), &ctx.resolver).await?;
+    let tcp = match ctx.ip_preference.preferred() {
+        Some(family) => {
+            ctx.dialer
+                .dial_tcp_preferred(&addrs, family == IpFamily::V6, None)
+                .await?
+        }
+        None => ctx.dialer.dial_tcp_dual_stack(&addrs, None).await?,
+    };
+    ctx.capture_brutal_socket(&tcp);
+    Ok(Box::new(tcp))
 }
 
 pub(super) async fn wrap_server_tls(
