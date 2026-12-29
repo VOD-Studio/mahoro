@@ -26,42 +26,6 @@ use super::script::{Command, Line, client_script};
 use super::{ALERT, APPLICATION, CCS, HANDSHAKE, HEADER_LEN, Session, invalid, send};
 use crate::sing_mux::MuxStream;
 
-#[cfg(test)]
-mod tests {
-    use super::{RestlsClient, TlsClientOptions, io};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, duplex};
-
-    #[tokio::test]
-    async fn force_tls12_with_tls13_hint_rejects_without_writing() {
-        let (carrier, mut peer) = duplex(1024);
-        let options = TlsClientOptions::default();
-        let client = RestlsClient::new("fixture", "", "tls13", true)
-            .unwrap()
-            .with_browser_profile(&options)
-            .unwrap();
-        let error = client
-            .connect(carrier, &options, "localhost")
-            .await
-            .err()
-            .expect("contradictory TLS settings must fail");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
-    }
-
-    #[test]
-    fn each_client_config_owns_its_fixed_random_script() {
-        let first = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
-        let second = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
-        assert!(!Arc::ptr_eq(&first.script, &second.script));
-        for client in [first, second] {
-            let length = client.script[0].length();
-            assert!((100..612).contains(&length));
-            assert_eq!(client.script[0].length(), length);
-        }
-    }
-}
-
 pub struct RestlsClient {
     secret: [u8; 32],
     script: Arc<[Line]>,
@@ -603,5 +567,41 @@ impl Transmit {
         self.counter = self.counter.wrapping_add(1);
         self.finished.clear();
         Ok((length, command))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RestlsClient, TlsClientOptions, io};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    #[tokio::test]
+    async fn force_tls12_with_tls13_hint_rejects_without_writing() {
+        let (carrier, mut peer) = duplex(1024);
+        let options = TlsClientOptions::default();
+        let client = RestlsClient::new("fixture", "", "tls13", true)
+            .unwrap()
+            .with_browser_profile(&options)
+            .unwrap();
+        let error = client
+            .connect(carrier, &options, "localhost")
+            .await
+            .err()
+            .expect("contradictory TLS settings must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn each_client_config_owns_its_fixed_random_script() {
+        let first = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
+        let second = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
+        assert!(!Arc::ptr_eq(&first.script, &second.script));
+        for client in [first, second] {
+            let length = client.script[0].length();
+            assert!((100..612).contains(&length));
+            assert_eq!(client.script[0].length(), length);
+        }
     }
 }
