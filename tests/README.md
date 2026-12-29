@@ -330,6 +330,23 @@ not a pass. A failure stops the run; do not splice restarts together.
 Latency includes the local echo endpoints and scheduler. The offered rate is
 fixed, not a throughput benchmark.
 
+To exercise HTTP pool turnover for a day on the **same client connection**:
+
+```sh
+unshare -Urn sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/benchmark-http-endurance.py --build "$CAND" \
+  --cycles 432 --output target/bench/day-http
+```
+
+Each 200-second cycle visits 192 origins, reuses the oldest connection before
+eviction and checks the exact 100 survivors. It verifies each path and body,
+the real idle deadlines, and socket counts before and after expiry. The
+`drained` row at 197 seconds is persisted ahead of the next cycle. The
+200-second boundary checks sockets again; closing the client must restore
+the startup socket count. Use `--cycles 2` for a turnover smoke and a separate
+`--allocations` run for glibc heap data. A missed deadline fails the run;
+do not combine partial runs into a complete day.
+
 To check a client that stops reading UDP-over-TCP replies, run the following
 Linux regression. It keeps a second association active, checks that the
 blocked one is released after a real 60-second write timeout and opens a
