@@ -125,7 +125,7 @@ rules: ['RULE-SET,inline,group', 'MATCH,DIRECT']
     tunnel.prepare_runtime_update(raw).unwrap().apply();
     assert_eq!(
         resolver.exchange(&aaaa).await.unwrap().answers,
-        [v6.clone()]
+        std::slice::from_ref(&v6)
     );
     let cidr = std::mem::take(&mut raw.dns.fake_ip_range6);
     raw.ipv6 = false;

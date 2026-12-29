@@ -15,8 +15,10 @@ const MTU: usize = 1280;
 fn folded(src: IpAddr, dst: IpAddr, udp: &[u8]) -> u16 {
     fn words(bytes: &[u8]) -> u32 {
         bytes
-            .chunks_exact(2)
-            .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&word| u32::from(u16::from_be_bytes(word)))
             .sum()
     }
     let address = |ip| match ip {
