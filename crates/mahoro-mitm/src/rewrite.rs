@@ -19,6 +19,7 @@ use crate::interceptor::{
     Interceptor, RequestAction, RequestBodyAction, RequestContext, ResponseAction,
     ResponseBodyAction, current_request_url, empty_body, full_body,
 };
+use crate::jq::CompiledJq;
 use crate::{BoxFuture, MitmError};
 
 /// Default backtrack ceiling applied to [`fancy_regex::Regex`] fallback patterns
@@ -200,6 +201,28 @@ impl CompiledRegex {
                     return None;
                 }
                 out.push_str(&text[last_end..]);
+                Some(out)
+            }
+        }
+    }
+
+    /// Replaces the first match in `text` using capture-group expansion, or returns `None`.
+    #[must_use]
+    pub fn replace_first(&self, text: &str, replacement: &str) -> Option<String> {
+        match &self.engine {
+            RegexEngine::Linear(re) => {
+                if !re.is_match(text) {
+                    return None;
+                }
+                Some(re.replace(text, replacement).into_owned())
+            }
+            RegexEngine::Fancy(re) => {
+                let caps = re.captures(text).ok()??;
+                let m = caps.get(0)?;
+                let mut out = String::with_capacity(text.len());
+                out.push_str(&text[..m.start()]);
+                caps.expand(replacement, &mut out);
+                out.push_str(&text[m.end()..]);
                 Some(out)
             }
         }
@@ -580,6 +603,16 @@ pub enum RewriteActionSpec {
         replacement: String,
         max_body_size: Option<usize>,
     },
+    /// Bounded, decompression-aware `jq` JSON transformation on request bodies.
+    RequestBodyJq {
+        expression: String,
+        max_body_size: Option<usize>,
+    },
+    /// Bounded, decompression-aware `jq` JSON transformation on response bodies.
+    ResponseBodyJq {
+        expression: String,
+        max_body_size: Option<usize>,
+    },
 }
 
 impl RewriteActionSpec {
@@ -594,6 +627,8 @@ impl RewriteActionSpec {
             Self::ResponseHeader(_) => "response-header",
             Self::RequestBody { .. } => "request-body",
             Self::ResponseBody { .. } => "response-body",
+            Self::RequestBodyJq { .. } => "request-body-jq",
+            Self::ResponseBodyJq { .. } => "response-body-jq",
         }
     }
 }
@@ -710,6 +745,14 @@ enum CompiledAction {
         replacement: String,
         max_body_size: usize,
     },
+    RequestBodyJq {
+        jq: CompiledJq,
+        max_body_size: usize,
+    },
+    ResponseBodyJq {
+        jq: CompiledJq,
+        max_body_size: usize,
+    },
 }
 
 impl CompiledAction {
@@ -722,6 +765,8 @@ impl CompiledAction {
             Self::ResponseHeader(_) => "response-header",
             Self::RequestBody { .. } => "request-body",
             Self::ResponseBody { .. } => "response-body",
+            Self::RequestBodyJq { .. } => "request-body-jq",
+            Self::ResponseBodyJq { .. } => "response-body-jq",
         }
     }
 }
@@ -879,6 +924,20 @@ impl CompiledRewriteRule {
             } => CompiledAction::ResponseBody {
                 regex: CompiledRegex::compile(&pattern)?,
                 replacement,
+                max_body_size: max_body_size.unwrap_or(default_max_body_size),
+            },
+            RewriteActionSpec::RequestBodyJq {
+                expression,
+                max_body_size,
+            } => CompiledAction::RequestBodyJq {
+                jq: CompiledJq::compile(&expression)?,
+                max_body_size: max_body_size.unwrap_or(default_max_body_size),
+            },
+            RewriteActionSpec::ResponseBodyJq {
+                expression,
+                max_body_size,
+            } => CompiledAction::ResponseBodyJq {
+                jq: CompiledJq::compile(&expression)?,
                 max_body_size: max_body_size.unwrap_or(default_max_body_size),
             },
         };
@@ -1193,7 +1252,8 @@ impl Interceptor for RewriteInterceptor {
                             rule.record_trace_hit(ctx, "request", false, None, false);
                         }
                     }
-                    CompiledAction::RequestBody { max_body_size, .. } => {
+                    CompiledAction::RequestBody { max_body_size, .. }
+                    | CompiledAction::RequestBodyJq { max_body_size, .. } => {
                         if rule.url_regex.is_match(&current_url)
                             && rule.matches_content_type(req.headers(), true)
                         {
@@ -1202,7 +1262,9 @@ impl Interceptor for RewriteInterceptor {
                             );
                         }
                     }
-                    CompiledAction::ResponseHeader(_) | CompiledAction::ResponseBody { .. } => {}
+                    CompiledAction::ResponseHeader(_)
+                    | CompiledAction::ResponseBody { .. }
+                    | CompiledAction::ResponseBodyJq { .. } => {}
                 }
             }
 
@@ -1232,13 +1294,10 @@ impl Interceptor for RewriteInterceptor {
             let mut text: Option<String> = None;
 
             for rule in &self.rules {
-                let CompiledAction::RequestBody {
-                    regex,
-                    replacement,
-                    max_body_size,
-                } = &rule.action
-                else {
-                    continue;
+                let max_body_size = match &rule.action {
+                    CompiledAction::RequestBody { max_body_size, .. }
+                    | CompiledAction::RequestBodyJq { max_body_size, .. } => *max_body_size,
+                    _ => continue,
                 };
                 if !rule.enabled.load(Ordering::Relaxed)
                     || !rule.matches_method(req.method())
@@ -1248,10 +1307,17 @@ impl Interceptor for RewriteInterceptor {
                     continue;
                 }
                 let current = text.as_deref().unwrap_or(initial_text);
-                if current.len() > *max_body_size {
+                if current.len() > max_body_size {
                     continue;
                 }
-                if let Some(replaced) = regex.replace_all(current, replacement) {
+                let updated = match &rule.action {
+                    CompiledAction::RequestBody {
+                        regex, replacement, ..
+                    } => regex.replace_all(current, replacement),
+                    CompiledAction::RequestBodyJq { jq, .. } => jq.rewrite_json_body(current),
+                    _ => None,
+                };
+                if let Some(replaced) = updated {
                     text = Some(replaced);
                     rule.record_trace_hit(ctx, "request", false, None, false);
                 }
@@ -1296,7 +1362,8 @@ impl Interceptor for RewriteInterceptor {
                             rule.record_trace_hit(ctx, "response", false, None, false);
                         }
                     }
-                    CompiledAction::ResponseBody { max_body_size, .. } => {
+                    CompiledAction::ResponseBody { max_body_size, .. }
+                    | CompiledAction::ResponseBodyJq { max_body_size, .. } => {
                         if rule.matches_response_url(ctx, effective_url.as_deref())
                             && rule.matches_content_type(resp.headers(), true)
                         {
@@ -1309,7 +1376,8 @@ impl Interceptor for RewriteInterceptor {
                     | CompiledAction::UrlHeader { .. }
                     | CompiledAction::Reject(_)
                     | CompiledAction::RequestHeader(_)
-                    | CompiledAction::RequestBody { .. } => {}
+                    | CompiledAction::RequestBody { .. }
+                    | CompiledAction::RequestBodyJq { .. } => {}
                 }
             }
 
@@ -1338,13 +1406,10 @@ impl Interceptor for RewriteInterceptor {
             let mut text: Option<String> = None;
 
             for rule in &self.rules {
-                let CompiledAction::ResponseBody {
-                    regex,
-                    replacement,
-                    max_body_size,
-                } = &rule.action
-                else {
-                    continue;
+                let max_body_size = match &rule.action {
+                    CompiledAction::ResponseBody { max_body_size, .. }
+                    | CompiledAction::ResponseBodyJq { max_body_size, .. } => *max_body_size,
+                    _ => continue,
                 };
                 if !rule.enabled.load(Ordering::Relaxed)
                     || !rule.matches_method(&ctx.method)
@@ -1355,10 +1420,17 @@ impl Interceptor for RewriteInterceptor {
                     continue;
                 }
                 let current = text.as_deref().unwrap_or(initial_text);
-                if current.len() > *max_body_size {
+                if current.len() > max_body_size {
                     continue;
                 }
-                if let Some(replaced) = regex.replace_all(current, replacement) {
+                let updated = match &rule.action {
+                    CompiledAction::ResponseBody {
+                        regex, replacement, ..
+                    } => regex.replace_all(current, replacement),
+                    CompiledAction::ResponseBodyJq { jq, .. } => jq.rewrite_json_body(current),
+                    _ => None,
+                };
+                if let Some(replaced) = updated {
                     text = Some(replaced);
                     rule.record_trace_hit(ctx, "response", false, None, false);
                 }

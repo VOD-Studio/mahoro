@@ -156,3 +156,32 @@ fn invalid_hostnames_and_ports_are_rejected() {
         );
     }
 }
+
+#[test]
+fn hostname_specific_ports_match_and_exclude_while_preserving_ipv6() {
+    let matcher = HostPortMatcher::new(
+        &[
+            "icbc1.wlphp.com:8444",
+            "*.example.com",
+            "-skip.example.com:8444",
+            "[2001:db8::1]:9443",
+            "2402:4e00:1200:ed00:0:9089:6dac:96b6",
+        ],
+        &["443", "8444"],
+    )
+    .unwrap();
+
+    assert!(matcher.matches("icbc1.wlphp.com", 8444));
+    assert!(!matcher.matches("icbc1.wlphp.com", 443));
+    assert!(matcher.matches("skip.example.com", 443));
+    assert!(!matcher.matches("skip.example.com", 8444));
+    assert!(matcher.matches("2001:db8::1", 9443));
+    assert!(!matcher.matches("2001:db8::1", 443));
+    assert!(matcher.matches("2402:4e00:1200:ed00:0:9089:6dac:96b6", 443));
+
+    // A hostname:port rule is active even when the global port list does not include that port.
+    let explicit_only = HostPortMatcher::new(&["icbc1.wlphp.com:8444"], &["443"]).unwrap();
+    assert!(!explicit_only.is_empty());
+    assert!(explicit_only.matches("icbc1.wlphp.com", 8444));
+    assert!(!explicit_only.matches("icbc1.wlphp.com", 443));
+}

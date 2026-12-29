@@ -12,6 +12,7 @@ pub mod codec;
 pub mod engine;
 pub mod http_engine;
 pub mod interceptor;
+pub mod jq;
 pub mod map_local;
 pub mod matcher;
 pub mod pinning;
