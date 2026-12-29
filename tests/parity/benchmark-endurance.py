@@ -83,8 +83,28 @@ def close_tcp(load, key, process):
     load.verify_sockets(process, wait=True)
 
 
+def scheduled_ticks(start, row):
+    # Use one clock for the entire run. Resetting it per window hides stalls
+    # in the socket scan, journal fsync and the next pair's setup.
+    begin = start + (row["window"] - 1) * WINDOW
+    row.update(missed_ticks=0, max_tick_lag_s=0.0)
+    tick = 0
+    while tick < WINDOW:
+        due = begin + tick
+        time.sleep(max(0, due - time.monotonic()))
+        lag = max(0, time.monotonic() - due)
+        row["max_tick_lag_s"] = max(row["max_tick_lag_s"], lag)
+        missed = min(int(lag), WINDOW - tick)
+        row["missed_ticks"] += missed
+        tick += missed
+        if tick == WINDOW:
+            break
+        yield tick
+        tick += 1
+    time.sleep(max(0, begin + WINDOW - time.monotonic()))
+
+
 def run_window(load, process, counter, held, idle_socket, previous_id, reload_due, state, status):
-    begin = time.monotonic()
     tcp = load.open("tcp")
     udp = "udp", idle_socket.getsockname()[1]
     probe = load.flows[udp] = work["Flow"](idle_socket, None)
@@ -93,22 +113,9 @@ def run_window(load, process, counter, held, idle_socket, previous_id, reload_du
     assert probe.identifier and probe.identifier != previous_id, "expired UDP tracker was reused"
     load.verify_sockets(process)
     times = {"tcp": [], "udp": []}
-    row = {"window": state["windows"] + 1, "missed_ticks": 0, "max_tick_lag_s": 0.0}
-    next_tick = 0
+    row = {"window": state["windows"] + 1}
     next_heartbeat = 30
-    while next_tick < WINDOW:
-        # Absolute deadlines avoid accumulating the cost of exchanges. Never
-        # send a burst to make up missed seconds after a scheduler stall.
-        due = begin + next_tick
-        time.sleep(max(0, due - time.monotonic()))
-        now = time.monotonic()
-        lag = max(0, now - due)
-        row["max_tick_lag_s"] = max(row["max_tick_lag_s"], lag)
-        missed = min(int(lag), WINDOW - next_tick)
-        row["missed_ticks"] += missed
-        next_tick += missed
-        if next_tick == WINDOW:
-            break
+    for next_tick in scheduled_ticks(state["start_monotonic_s"], row):
         for kind, flow in held:
             if counter:
                 load.exchange(flow)
@@ -145,8 +152,6 @@ def run_window(load, process, counter, held, idle_socket, previous_id, reload_du
                          current=sample(process, counter))
             persist(status, state)
             next_heartbeat += 30
-        next_tick += 1
-    time.sleep(max(0, begin + WINDOW - time.monotonic()))
     assert "udp_present_s" in row and "udp_gone_s" in row and tcp not in load.flows, row
     assert ("reload_ms" in row) == reload_due, row
     load.snapshot()

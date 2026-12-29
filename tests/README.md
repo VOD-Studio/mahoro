@@ -323,8 +323,10 @@ listener via SIGHUP. Run a control with `--reload-every 0` and a separate
 (roughly every 30 seconds), completed window count and, on completion, first
 and last quarter medians, byte totals and the final drain. Check heartbeat
 freshness: a killed runner can leave `running` on disk. Only `complete` means
-the full duration and drain passed without missed ticks or detected suspension;
-`gapped` is not a pass. A failure stops the run; do not splice restarts together.
+the full duration and drain passed without missed ticks or detected suspension.
+All windows use the same monotonic schedule. Delays between windows, including
+slow log writes, count against it. Missed ticks are not replayed; `gapped` is
+not a pass. A failure stops the run; do not splice restarts together.
 Latency includes the local echo endpoints and scheduler. The offered rate is
 fixed, not a throughput benchmark.
 
