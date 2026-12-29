@@ -63,5 +63,6 @@ tower-service = "0.3"
 url = "2"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio = { version = "1", features = ["test-util"] }
 

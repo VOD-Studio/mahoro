@@ -3754,6 +3754,7 @@ dependencies = [
  "openssl",
  "percent-encoding",
  "quinn-jls",
+ "rcgen",
  "regex",
  "rustls-native-certs",
  "serde",

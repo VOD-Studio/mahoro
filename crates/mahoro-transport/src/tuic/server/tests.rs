@@ -330,8 +330,6 @@ async fn v5_overflow_preserves_fifo_and_isolates_partial_packets_and_fragments()
     assert!(input.defragger.feed(first).is_none());
     fragment.frag_id = 1;
     slow.conn.deliver(slow.id, fragment.to_bytes().into());
-    let error = input.read(read, incomplete).await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     let second = input.read(read, incomplete).await.unwrap();
     assert_eq!(second, fragment);
     assert!(input.defragger.feed(second).is_none());
@@ -341,6 +339,39 @@ async fn v5_overflow_preserves_fifo_and_isolates_partial_packets_and_fragments()
         input.read(read, incomplete).await.unwrap(),
         packet(slow.id, 903)
     );
+}
+
+#[tokio::test]
+async fn v4_overflow_clears_partial_frame_even_if_read_is_cancelled_but_not_decode_errors() {
+    let (_server, dialed, _peer) = udp_pair(false).await;
+    let dial = dial_once(dialed);
+    let client = Handle::new(2);
+    let slow = association::<_, ()>(&client, &dial, 7_u32).await.unwrap();
+    let target = v4::Address::from_target("example.test", None, 53);
+    let packet = |n| v4::Packet::new(slow.id, target.clone(), vec![n]);
+    for n in 0..UDP_ASSOCIATION_QUEUE {
+        let mut bytes = packet(n as u8).to_bytes();
+        if n == UDP_ASSOCIATION_QUEUE - 1 {
+            bytes.push(v4::VERSION);
+        }
+        slow.conn.deliver(slow.id, bytes.into());
+    }
+    slow.conn.deliver(slow.id, packet(200).to_bytes().into());
+
+    let mut input = slow.input.lock().await;
+    let read = v4::Packet::decode;
+    let incomplete = v4::DecodeError::is_incomplete;
+    for n in 0..UDP_ASSOCIATION_QUEUE {
+        assert_eq!(input.read(read, incomplete).await.unwrap(), packet(n as u8));
+    }
+    tokio::task::yield_now().await;
+    assert!(input.read(read, incomplete).now_or_never().is_none());
+    let mut bytes = packet(201).to_bytes();
+    bytes.extend_from_slice(&v4::heartbeat());
+    slow.conn.deliver(slow.id, bytes.into());
+    assert_eq!(input.read(read, incomplete).await.unwrap(), packet(201));
+    let error = input.read(read, incomplete).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]
@@ -375,7 +406,7 @@ async fn v4_close_discards_queued_data_and_wakes_pending_receivers() {
 }
 
 #[tokio::test]
-async fn server_reports_one_overflow_per_gap_and_accepts_new_packets() {
+async fn server_overflow_preserves_fifo_and_accepts_new_packets() {
     let (_server, _dialed, peer) = udp_pair(false).await;
     let handler = Handler::<_, u32, ()>::new((), 1373);
     let target = SocksAddr::Domain("example.test".to_owned(), 53);
@@ -402,9 +433,15 @@ async fn server_reports_one_overflow_per_gap_and_accepts_new_packets() {
         assert_eq!(address, target);
     }
     assert!(deliver(904).is_none());
-    let error = assoc.recv_from().await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(assoc.recv_from().await.unwrap().0, 904_u16.to_be_bytes());
+    let pending = assoc.recv_from();
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    handler.dissociate(7);
+    assert_eq!(
+        pending.await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
 }
 
 #[tokio::test]
