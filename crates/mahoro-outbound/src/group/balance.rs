@@ -195,7 +195,7 @@ pub(super) fn destination_key(metadata: &Metadata) -> Cow<'_, str> {
     }
     metadata
         .dst_ip
-        .map_or_else(|| Cow::Borrowed(""), |ip| Cow::Owned(ip.to_string()))
+        .map_or(Cow::Borrowed(""), |ip| Cow::Owned(ip.to_string()))
 }
 
 fn jump_hash(mut key: u64, buckets: usize) -> usize {

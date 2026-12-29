@@ -239,7 +239,7 @@ async fn a_discarded_candidate_keeps_the_old_download_but_activation_cancels_it(
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let yaml = format!("find-process-mode: 'off'\nrule-providers:\n  remote: {{type: http, interval: 60, path: list, url: 'http://{}/rules', behavior: domain, format: text}}", listener.local_addr().unwrap());
         fs::write(home.join("list"), "local.test\n").unwrap();
-        fs::File::open(home.join("list")).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        fs::OpenOptions::new().write(true).open(home.join("list")).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
         let profile = parse_and_validate_at(yaml.as_bytes(), home).unwrap();
         let old = Tunnel::from_validated_config_at(&profile, None, ConnectionManager::new(), home).unwrap();
         old.initialize_providers().await;

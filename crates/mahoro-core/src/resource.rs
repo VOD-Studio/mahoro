@@ -210,7 +210,7 @@ impl ResourceFile {
         self.path.path()
     }
 
-    fn open(&self) -> Result<Option<std::fs::File>, String> {
+    fn open(&self, options: &OpenOptions) -> Result<Option<std::fs::File>, String> {
         let path = self.checked_path()?;
         let open_error = |error| format!("open {}: {}", self.path().display(), file_error(&error));
         // Opening a pipe can itself block the worker indefinitely.
@@ -222,18 +222,18 @@ impl ResourceFile {
             }
             Ok(_) => {}
         }
-        std::fs::File::open(path).map(Some).map_err(open_error)
+        options.open(path).map(Some).map_err(open_error)
     }
 
-    fn existing(&self) -> Result<std::fs::File, String> {
-        self.open()?
+    fn existing(&self, options: &OpenOptions) -> Result<std::fs::File, String> {
+        self.open(options)?
             .ok_or_else(|| format!("open {}: no such file or directory", self.path().display()))
     }
 
     fn digest(&self) -> Result<Option<[u8; 32]>, String> {
         use sha2::{Digest, Sha256};
 
-        let Some(file) = self.open()? else {
+        let Some(file) = self.open(OpenOptions::new().read(true))? else {
             return Ok(None);
         };
         let mut input = file.take(MAX_RESOURCE_BYTES + 1);
@@ -252,7 +252,7 @@ impl ResourceFile {
     }
 
     pub(crate) fn read(&self) -> Result<(Vec<u8>, Option<SystemTime>), String> {
-        let file = self.existing()?;
+        let file = self.existing(OpenOptions::new().read(true))?;
         let metadata = file.metadata().map_err(|error| file_error(&error))?;
         check_size(metadata.len())?;
         let modified = metadata.modified().ok();
@@ -319,7 +319,18 @@ impl ResourceFile {
     }
 
     pub(crate) fn touch(&self) -> Result<(), String> {
-        self.existing()?
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+
+            // SetFileTime needs attribute access, not permission to rewrite the cached bytes.
+            options.access_mode(FILE_WRITE_ATTRIBUTES);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        self.existing(&options)?
             .set_modified(SystemTime::now())
             .map_err(|error| format!("touch {}: {error}", self.path().display()))
     }

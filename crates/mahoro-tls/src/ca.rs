@@ -571,6 +571,33 @@ impl ServerCertVerifier for FingerprintVerifier {
     provider_signatures!(rustls);
 }
 
+/// Custom `rustls` verifier for `skip-cert-verify: true`.
+#[derive(Debug)]
+pub(crate) struct InsecureSkipVerify {
+    provider: Arc<CryptoProvider>,
+}
+
+impl InsecureSkipVerify {
+    pub(crate) fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ServerCertVerifier for InsecureSkipVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    provider_signatures!(rustls);
+}
+
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
@@ -642,31 +669,4 @@ mod fingerprint_tests {
                 .is_err()
         );
     }
-}
-
-/// Custom `rustls` verifier for `skip-cert-verify: true`.
-#[derive(Debug)]
-pub(crate) struct InsecureSkipVerify {
-    provider: Arc<CryptoProvider>,
-}
-
-impl InsecureSkipVerify {
-    pub(crate) fn new(provider: Arc<CryptoProvider>) -> Self {
-        Self { provider }
-    }
-}
-
-impl ServerCertVerifier for InsecureSkipVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    provider_signatures!(rustls);
 }

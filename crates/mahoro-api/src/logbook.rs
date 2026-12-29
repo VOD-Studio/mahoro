@@ -153,18 +153,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn auth_filtered_pagination_redaction_and_clear_are_independent_of_live_logs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log.redb");
-        let cache = Arc::new(CacheStore::open(&path).unwrap());
-        let book = Logbook::start(
-            cache,
+    fn open_book(path: &std::path::Path) -> Arc<Logbook> {
+        Logbook::start(
+            Arc::new(CacheStore::open(path).unwrap()),
             &Settings {
                 enable: true,
                 ..Default::default()
             },
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn auth_filtered_pagination_redaction_and_clear_are_independent_of_live_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.redb");
+        let book = open_book(&path);
         let router = controller(SECRET, Some(book.clone()));
         for method in [Method::GET, Method::DELETE] {
             request(&router, method, "", false, StatusCode::UNAUTHORIZED).await;
@@ -224,7 +227,15 @@ mod tests {
         assert!(second["next_cursor"].is_null());
         let all = request(&router, Method::GET, "", true, StatusCode::OK).await;
         assert_eq!(all["events"][0]["kind"], "group-switch");
+
+        // Windows enforces redb's file lock even for raw reads. Inspect before clearing.
+        book.stop();
         assert_private_absent(&std::fs::read(&path).unwrap());
+
+        let book = open_book(&path);
+        let router = controller(SECRET, Some(book.clone()));
+        let restored = request(&router, Method::GET, query, true, StatusCode::OK).await;
+        assert_eq!(restored["events"], first["events"]);
         request(&router, Method::DELETE, "", true, StatusCode::NO_CONTENT).await;
         let empty = request(&router, Method::GET, "", true, StatusCode::OK).await;
         assert_eq!(empty["events"], json!([]));
@@ -234,14 +245,7 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_secret_or_disabled_book_does_not_expose_history() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(CacheStore::open(dir.path().join("cache.redb")).unwrap());
-        let book = Logbook::start(
-            cache,
-            &Settings {
-                enable: true,
-                ..Default::default()
-            },
-        );
+        let book = open_book(&dir.path().join("cache.redb"));
         for router in [controller("", Some(book.clone())), controller(SECRET, None)] {
             for method in [Method::GET, Method::DELETE] {
                 request(&router, method, "", true, StatusCode::NOT_FOUND).await;

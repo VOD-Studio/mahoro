@@ -183,7 +183,8 @@ fn load_or_generate_creates_once_reloads_thereafter_and_rejects_half_pair() {
 
 #[test]
 fn pem_source_classifies_inline_and_resolves_paths() {
-    let home = std::path::Path::new("/tmp/mahoro-home");
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
     let inline = "  -----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----\n";
     assert_eq!(
         PemSource::from_config(home, inline).unwrap(),

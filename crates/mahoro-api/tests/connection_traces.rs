@@ -1674,17 +1674,34 @@ rules:
     }
 }
 
-#[tokio::test]
-async fn websocket_connections_stays_compatible_and_cache_does_not_persist_traces() {
-    let echo_addr = spawn_tcp_echo().await;
+#[test]
+fn websocket_connections_stays_compatible_and_cache_does_not_persist_traces() {
     let home = tempfile::tempdir().unwrap();
     let cache_path = home.path().join("mahoro-cache.redb");
     let cache = Arc::new(CacheStore::open(&cache_path).unwrap());
+    // The upgraded WebSocket retains the tunnel independently of the listener.
+    // Drop its runtime before inspecting the file locked by redb on Windows.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(exercise_websocket_and_trace(cache));
+
+    let db_bytes = std::fs::read(&cache_path).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"never-persisted-history.test".len())
+            .any(|w| w == b"never-persisted-history.test"),
+        "connection traces must never be persisted to disk"
+    );
+}
+
+async fn exercise_websocket_and_trace(cache: Arc<CacheStore>) {
+    let echo_addr = spawn_tcp_echo().await;
     let cfg =
         parse_and_validate(b"secret: ws-secret\nmode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
     let stats = ConnectionManager::new();
-    let tunnel =
-        Tunnel::from_validated_config(&cfg, Some(Arc::clone(&cache)), Arc::clone(&stats)).unwrap();
+    let tunnel = Tunnel::from_validated_config(&cfg, Some(cache), Arc::clone(&stats)).unwrap();
     let runtime = TestRuntime::new(cfg.raw.clone(), Arc::clone(&tunnel));
     let controller = Controller::new(runtime);
 
@@ -1799,17 +1816,6 @@ async fn websocket_connections_stays_compatible_and_cache_does_not_persist_trace
     drop(c2);
     r2.await.unwrap().unwrap();
     assert_eq!(stats.traces().state().retained_flows, 1);
-
-    // Inspect the on-disk redb file: no trace hostnames were written to disk!
-    drop(tunnel);
-    drop(cache);
-    let db_bytes = std::fs::read(&cache_path).unwrap();
-    assert!(
-        !db_bytes
-            .windows(b"never-persisted-history.test".len())
-            .any(|w| w == b"never-persisted-history.test"),
-        "connection traces must never be persisted to disk"
-    );
 }
 
 #[cfg(feature = "mitm")]

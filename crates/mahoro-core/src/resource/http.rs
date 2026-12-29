@@ -1369,14 +1369,19 @@ mod tests {
         });
         let update = fetch(None).await.unwrap().unwrap();
         update.file.commit().unwrap();
+        let stale = std::time::SystemTime::UNIX_EPOCH;
         for contents in [None, Some(b"evil"), Some(b"good")] {
             if let Some(data) = contents {
-                std::fs::write(file.path(), data).unwrap();
+                let mut cached = std::fs::File::create(file.path()).unwrap();
+                cached.write_all(data).unwrap();
+                cached.set_modified(stale).unwrap();
             } else {
                 std::fs::remove_file(file.path()).unwrap();
             }
             assert!(fetch(Some(update.hash)).await.unwrap().is_none());
-            assert_eq!(file.read().unwrap().0, b"good");
+            let (bytes, modified) = file.read().unwrap();
+            assert_eq!(bytes, b"good");
+            assert!(modified.unwrap() > stale);
         }
         server.await.unwrap();
     }

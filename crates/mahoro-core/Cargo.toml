@@ -69,6 +69,9 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 url = "2"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false }
