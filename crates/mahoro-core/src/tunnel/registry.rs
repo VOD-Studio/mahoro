@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use indexmap::map::Entry;
 use mahoro_outbound::adapter::ProxyAdapter;
 use mahoro_outbound::group::{GroupPlan, build_proxy_groups_with_providers};
 use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy_at};
@@ -56,16 +57,17 @@ impl ProxyRegistry {
         home: &Path,
     ) -> Result<Self, ConfigError> {
         let mut registry = Self::default().proxies;
+        registry.reserve(raw.proxies.len() + raw.proxy_groups.len() + 1);
         for pmap in &raw.proxies {
             let adapter = match continuity.and_then(|current| current.preserved_proxy(pmap, raw)) {
                 Some(adapter) => adapter,
                 None => parse_proxy_at(pmap, home)
                     .map_err(|error| ConfigError::from_proxy(pmap, error))?,
             };
-            if registry.contains_key(adapter.name()) {
+            let Entry::Vacant(entry) = registry.entry(adapter.name().to_owned()) else {
                 return Err(format!("proxy {} is the duplicate name", adapter.name()).into());
-            }
-            registry.insert(adapter.name().to_owned(), adapter);
+            };
+            entry.insert(adapter);
         }
         let saved_selected = cache
             .and_then(|cache| cache.selected_map_for(raw.profile.store_selected).ok())

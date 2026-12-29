@@ -1,5 +1,6 @@
 //! Decode proxy groups once before constructing any live adapters.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub(super) struct PlannedGroup {
     pub name: String,
     pub kind: Kind,
     pub proxies: Vec<String>,
+    pub included: Arc<[String]>,
     pub sources: Vec<String>,
     pub url: String,
     pub interval: Option<Duration>,
@@ -173,7 +175,7 @@ impl<'a> Common<'a> {
         }
     }
 
-    fn resolve(mut self, registry: &Registry<'_>) -> Result<PlannedGroup, String> {
+    fn resolve(mut self, registry: &mut Registry<'_>) -> Result<PlannedGroup, String> {
         let name = self.name;
         if name.is_empty() || self.kind.is_empty() {
             return Err("format error".into());
@@ -195,7 +197,13 @@ impl<'a> Common<'a> {
             "fallback" | "url-test" => decode_flag(&self.fields, "chain-health", false)?,
             _ => false,
         };
-        let include = Arc::new(NameFilters::parse(&self.filter)?);
+        let filter = GroupFilter::get(&mut registry.filters, std::mem::take(&mut self.filter))?;
+        let include = filter.names.clone();
+        let included = if self.include_proxies {
+            filter.expand(&registry.all_nodes)
+        } else {
+            Arc::default()
+        };
         if self.include_providers {
             self.sources = registry
                 .all_providers
@@ -203,24 +211,11 @@ impl<'a> Common<'a> {
                 .map(|s| (*s).to_owned())
                 .collect();
         }
-        if self.include_proxies {
-            for &proxy in &registry.all_nodes {
-                let count = if include.is_empty() {
-                    1
-                } else {
-                    include.match_count(proxy)
-                };
-                self.proxies
-                    .extend(std::iter::repeat_n(proxy, count).map(str::to_owned));
+        if self.proxies.is_empty() && included.is_empty() && self.sources.is_empty() {
+            if !self.include_proxies || chain_health {
+                return Err(format!("{name}: `use` or `proxies` missing"));
             }
-            // An opt-in automatic group must not invent a DIRECT/COMPATIBLE
-            // member when include-all resolves to an empty set.
-            if !chain_health && self.proxies.is_empty() && self.sources.is_empty() {
-                self.proxies.push(self.fallback.clone());
-            }
-        }
-        if self.proxies.is_empty() && self.sources.is_empty() {
-            return Err(format!("{name}: `use` or `proxies` missing"));
+            self.proxies.push(self.fallback.clone());
         }
         let expected =
             parse_unsigned_ranges::<u16>(&self.expected).map_err(|e| format!("{name}: {e}"))?;
@@ -241,15 +236,19 @@ impl<'a> Common<'a> {
                 return Err(format!("{name}: '{member}' not found"));
             }
         }
-        if !self.proxies.is_empty() && registry.providers.contains(name) {
+        if (!self.proxies.is_empty() || !included.is_empty()) && registry.providers.contains(name) {
             return Err(format!("{name}: duplicate provider name"));
         }
         let kind = self.variant()?;
+        let exclude = GroupFilter::get(&mut registry.filters, self.exclude)?
+            .names
+            .clone();
         Ok(PlannedGroup {
             chain_health,
             name: name.into(),
             kind,
             proxies: self.proxies,
+            included,
             sources: self.sources,
             url: self.url,
             interval: (self.interval != 0).then(|| Duration::from_secs(self.interval as u64)),
@@ -267,7 +266,7 @@ impl<'a> Common<'a> {
             lazy: self.lazy,
             disable_udp: self.disable_udp,
             include,
-            exclude: Arc::new(NameFilters::parse(&self.exclude)?),
+            exclude,
             exclude_types: self
                 .exclude_types
                 .split('|')
@@ -280,6 +279,43 @@ impl<'a> Common<'a> {
     }
 }
 
+// 同一份配置内，相同的原始表达式只编译一次。仅缓存从静态节点展开的名称，
+// 显式成员与空组回退按组处理，适配器仍从本次构建的注册表中查找。
+struct GroupFilter {
+    names: Arc<NameFilters>,
+    included: Option<Arc<[String]>>,
+}
+
+impl GroupFilter {
+    fn get(filters: &mut HashMap<String, Self>, pattern: String) -> Result<&mut Self, String> {
+        Ok(match filters.entry(pattern) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let names = Arc::new(NameFilters::parse(entry.key())?);
+                entry.insert(Self {
+                    names,
+                    included: None,
+                })
+            }
+        })
+    }
+
+    fn expand(&mut self, nodes: &[&str]) -> Arc<[String]> {
+        self.included
+            .get_or_insert_with(|| {
+                if self.names.is_empty() {
+                    return nodes.iter().map(|&name| name.to_owned()).collect();
+                }
+                nodes
+                    .iter()
+                    .flat_map(|&name| std::iter::repeat_n(name, self.names.match_count(name)))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .clone()
+    }
+}
+
 struct Registry<'a> {
     nodes: HashSet<&'a str>,
     providers: HashSet<&'a str>,
@@ -287,6 +323,7 @@ struct Registry<'a> {
     all_providers: Vec<&'a str>,
     groups: HashSet<&'a str>,
     compatible: HashSet<&'a str>,
+    filters: HashMap<String, GroupFilter>,
 }
 
 impl GroupPlan {
@@ -328,19 +365,21 @@ impl GroupPlan {
             return Ok(Self::default());
         }
         let nodes: HashSet<_> = nodes.collect();
-        let mut all_nodes: Vec<_> = nodes
-            .iter()
-            .copied()
-            .filter(|name| {
+        let mut all_nodes = Vec::new();
+        if common.iter().flatten().any(|group| group.include_proxies) {
+            all_nodes.extend(nodes.iter().copied().filter(|name| {
                 !matches!(
                     *name,
                     "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
                 )
-            })
-            .collect();
-        all_nodes.sort_unstable();
-        let mut all_providers: Vec<_> = providers.iter().copied().collect();
-        all_providers.sort_unstable();
+            }));
+            all_nodes.sort_unstable();
+        }
+        let mut all_providers = Vec::new();
+        if common.iter().flatten().any(|group| group.include_providers) {
+            all_providers.extend(providers.iter().copied());
+            all_providers.sort_unstable();
+        }
         let mut registry = Registry {
             nodes,
             providers,
@@ -348,6 +387,7 @@ impl GroupPlan {
             all_providers,
             groups: HashSet::with_capacity(order.len()),
             compatible: HashSet::new(),
+            filters: HashMap::new(),
         };
         let mut plan = Self {
             groups: Vec::with_capacity(order.len()),
@@ -358,13 +398,13 @@ impl GroupPlan {
             let group = common[declared]
                 .take()
                 .expect("each index is sorted once")
-                .resolve(&registry)
+                .resolve(&mut registry)
                 .map_err(|error| format!("proxy group[{index}]: {error}"))?;
             if registry.nodes.contains(name) {
                 return Err(format!("proxy group {name}: the duplicate name"));
             }
             registry.groups.insert(name);
-            if !group.proxies.is_empty() {
+            if !group.proxies.is_empty() || !group.included.is_empty() {
                 registry.compatible.insert(name);
             }
             plan.declarations[declared] = index;
