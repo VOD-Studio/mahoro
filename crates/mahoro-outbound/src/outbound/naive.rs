@@ -426,7 +426,7 @@ impl ProxyAdapter for Naive {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                Default::default(),
                 self.endpoint.server.clone(),
             ))
         })

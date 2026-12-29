@@ -137,7 +137,7 @@ impl ProxyAdapter for ZeroTier {
                     preference,
                 }),
                 destination,
-                None,
+                Default::default(),
                 self.profile.network.clone(),
             ))
         })

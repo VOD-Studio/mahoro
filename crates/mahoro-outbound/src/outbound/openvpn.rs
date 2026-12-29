@@ -235,7 +235,7 @@ impl ProxyAdapter for OpenVpn {
                     preference: self.config.preference,
                 }),
                 destination,
-                None,
+                Default::default(),
                 self.config.server.clone(),
             ))
         })

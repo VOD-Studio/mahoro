@@ -243,7 +243,7 @@ impl ProxyAdapter for SnellAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

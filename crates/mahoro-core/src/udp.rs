@@ -14,11 +14,8 @@ use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::conn_trace::{FlowStatus, FlowTraceGuard, TraceStage};
 use mahoro_common::metadata::Metadata;
 use mahoro_common::notes;
-use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
-use mahoro_outbound::adapter::{
-    DatagramSocket, DirectIpPreference, TrackedDatagram, resolve_direct_udp_target,
-    resolve_udp_target,
-};
+use mahoro_dns::resolver::DnsResolver;
+use mahoro_outbound::adapter::{DatagramSocket, TrackedDatagram, UdpResolution};
 pub use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, Sleep, sleep};
@@ -259,7 +256,7 @@ impl Tunnel {
         resolver: &DnsResolver,
         target: &SocksAddr,
         socket: &dyn DatagramSocket,
-        direct_ip_preference: Option<DirectIpPreference>,
+        resolution: UdpResolution,
     ) -> io::Result<SocketAddr> {
         let metadata = match target {
             SocksAddr::Domain(host, port) => Metadata {
@@ -285,19 +282,7 @@ impl Tunnel {
         if let Some(resolved) = socket.resolve_target(&metadata) {
             return resolved.await;
         }
-        if let Some(preference) = direct_ip_preference {
-            with_query_initiator(
-                QueryInitiator::Direct,
-                resolve_direct_udp_target(
-                    resolver.direct().unwrap_or(resolver),
-                    &metadata,
-                    preference,
-                ),
-            )
-            .await
-        } else {
-            resolve_udp_target(resolver, &metadata).await
-        }
+        resolution.resolve(resolver, &metadata).await
     }
 
     /// Routes the first datagram and uses the selected outbound for the rest of the session.
@@ -436,7 +421,7 @@ impl Tunnel {
             }
         };
         let destination = outbound.destination;
-        let direct_ip_preference = outbound.direct_ip_preference;
+        let resolution = outbound.resolution;
         outbound.record_destination(metadata);
         if let Some(guard) = trace_guard.as_ref() {
             guard.mark_tracker_attached(&outbound.chain);
@@ -506,7 +491,7 @@ impl Tunnel {
                             &packet.resolver,
                             &packet.target,
                             socket.as_ref(),
-                            direct_ip_preference,
+                            resolution,
                         ))
                         .await
                         else {

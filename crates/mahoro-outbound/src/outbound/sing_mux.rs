@@ -239,7 +239,7 @@ impl ProxyAdapter for SingMuxAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

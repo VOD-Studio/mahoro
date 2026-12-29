@@ -510,7 +510,7 @@ impl ProxyAdapter for Hysteria {
                     resolver: context.resolver.clone(),
                 }),
                 destination,
-                None,
+                Default::default(),
                 session.remote_addr().ip().to_string(),
             ))
         })

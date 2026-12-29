@@ -487,7 +487,7 @@ impl ProxyAdapter for ShadowQuic {
                     initial: destination,
                 }),
                 destination,
-                None,
+                Default::default(),
                 client.peer_ip().to_string(),
             ))
         })

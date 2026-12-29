@@ -424,7 +424,7 @@ impl ProxyAdapter for Masque {
                     preference: self.route.preference,
                 }),
                 destination,
-                None,
+                Default::default(),
                 String::new(),
             ))
         })

@@ -660,7 +660,7 @@ impl ProxyAdapter for VlessAdapter {
                 self,
                 socket,
                 target,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

@@ -24,10 +24,10 @@ use std::time::Duration;
 use hickory_proto::op::Message;
 use history::{HistoryQueue, UrlHistories};
 use indexmap::IndexMap;
-use mahoro_common::constant::LogLevel;
+use mahoro_common::constant::{DnsMode, LogLevel};
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_dns::resolver::{DnsResolver, IpFamily, QueryInitiator, with_query_initiator};
 use mahoro_net::dialer::{Dialer, TcpConnection};
 use mahoro_net::interfaces::scoped_ipv6_socket;
 use mahoro_net::tcp_brutal::BrutalSocket;
@@ -980,7 +980,7 @@ pub async fn resolve_udp_target(
     Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
 }
 
-/// Address family policy for a configured direct outbound.
+/// Address family policy for a configured outbound.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum DirectIpPreference {
     #[default]
@@ -1019,6 +1019,52 @@ impl DirectIpPreference {
     }
 }
 
+/// The selected adapter owns DNS policy for every uncached target on the association.
+/// Tunnel-specific socket resolvers take precedence over this policy.
+#[derive(Clone, Copy, Debug)]
+pub enum UdpResolution {
+    Main(DirectIpPreference),
+    Direct(DirectIpPreference),
+}
+
+impl Default for UdpResolution {
+    fn default() -> Self {
+        Self::Main(DirectIpPreference::DualStack)
+    }
+}
+
+impl UdpResolution {
+    pub async fn resolve(
+        self,
+        resolver: &DnsResolver,
+        metadata: &Metadata,
+    ) -> io::Result<SocketAddr> {
+        match self {
+            Self::Main(preference) => {
+                resolve_direct_udp_target(resolver, metadata, preference).await
+            }
+            Self::Direct(preference) => {
+                let direct = resolver.direct();
+                with_query_initiator(QueryInitiator::Direct, async {
+                    // An IP rule can resolve the name before DIRECT is selected.
+                    // Mapping/Hosts, literals and scoped endpoints are already final.
+                    if let Some(direct) = direct
+                        && metadata.dst_ip.is_some()
+                        && !metadata.host.is_empty()
+                        && metadata.scoped_destination().is_none()
+                        && !matches!(metadata.dns_mode, DnsMode::Mapping | DnsMode::Hosts)
+                    {
+                        return resolve_udp_host(direct, metadata, preference).await;
+                    }
+                    resolve_direct_udp_target(direct.unwrap_or(resolver), metadata, preference)
+                        .await
+                })
+                .await
+            }
+        }
+    }
+}
+
 pub async fn resolve_direct_udp_target(
     resolver: &DnsResolver,
     metadata: &Metadata,
@@ -1031,9 +1077,17 @@ pub async fn resolve_direct_udp_target(
             metadata.dst_port,
         ));
     }
-    if metadata.dst_ip.is_some() {
-        return resolve_udp_target(resolver, metadata).await;
+    if let Some(ip) = metadata.dst_ip {
+        return Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port));
     }
+    resolve_udp_host(resolver, metadata, preference).await
+}
+
+async fn resolve_udp_host(
+    resolver: &DnsResolver,
+    metadata: &Metadata,
+    preference: DirectIpPreference,
+) -> io::Result<SocketAddr> {
     let address = match preference.only() {
         Some(family) => {
             resolver
@@ -1054,7 +1108,7 @@ pub struct TrackedDatagram {
     pub destination: SocketAddr,
     /// 本地 DNS 劫持和丢弃型出站可用占位地址收发，不能把它展示为目标。
     pub destination_is_resolved: bool,
-    pub direct_ip_preference: Option<DirectIpPreference>,
+    pub resolution: UdpResolution,
     pub chain: Vec<String>,
     pub provider_chain: Vec<String>,
     pub remote_destination: String,
@@ -1074,7 +1128,7 @@ impl TrackedDatagram {
         adapter: &impl ProxyAdapter,
         socket: Box<dyn DatagramSocket>,
         destination: SocketAddr,
-        direct_ip_preference: Option<DirectIpPreference>,
+        resolution: UdpResolution,
         remote_destination: String,
     ) -> Self {
         Self {
@@ -1082,7 +1136,7 @@ impl TrackedDatagram {
             destination,
             destination_is_resolved: adapter.proxy_type() != ProxyType::Dns
                 && !destination.ip().is_unspecified(),
-            direct_ip_preference,
+            resolution,
             chain: display_chain(adapter.name()),
             provider_chain: provider_chain(adapter.provider_name()),
             remote_destination,
@@ -1098,7 +1152,7 @@ pub(crate) fn discard_datagram(
         adapter,
         Box::new(DiscardDatagram),
         destination,
-        None,
+        Default::default(),
         String::new(),
     )
 }

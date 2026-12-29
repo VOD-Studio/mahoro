@@ -470,7 +470,7 @@ impl ProxyAdapter for VmessAdapter {
                 self,
                 socket,
                 target,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

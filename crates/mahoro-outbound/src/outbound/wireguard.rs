@@ -522,7 +522,7 @@ impl ProxyAdapter for WireGuard {
                 self,
                 Box::new(WireGuardDatagram { socket, runtime }),
                 destination,
-                None,
+                Default::default(),
                 String::new(),
             ))
         })

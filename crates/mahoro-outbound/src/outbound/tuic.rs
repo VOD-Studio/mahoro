@@ -493,7 +493,7 @@ impl ProxyAdapter for Tuic {
                 self,
                 socket,
                 destination,
-                None,
+                Default::default(),
                 peer.to_string(),
             ))
         })

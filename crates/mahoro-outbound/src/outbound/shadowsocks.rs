@@ -695,7 +695,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 self,
                 socket,
                 target,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

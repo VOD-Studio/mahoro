@@ -83,7 +83,7 @@ impl ProxyAdapter for DnsAdapter {
                     inbox: Mutex::new(inbox),
                 }),
                 datagram_destination(metadata),
-                None,
+                Default::default(),
                 String::new(),
             ))
         })

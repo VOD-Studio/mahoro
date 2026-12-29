@@ -189,7 +189,7 @@ impl ProxyAdapter for Socks5Adapter {
                     relay,
                 }),
                 target,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })

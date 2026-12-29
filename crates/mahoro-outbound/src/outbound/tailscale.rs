@@ -690,7 +690,7 @@ impl ProxyAdapter for Tailscale {
                     resolver: ctx.resolver.clone(),
                 }),
                 destination,
-                None,
+                Default::default(),
                 String::new(),
             ))
         })

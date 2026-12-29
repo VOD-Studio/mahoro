@@ -1215,7 +1215,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(uot::Client::new(stream)),
                         destination,
-                        None,
+                        Default::default(),
                         endpoint.host.clone(),
                     ))
                 }
@@ -1225,7 +1225,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(V2DatagramSocket(dgrams)),
                         destination,
-                        None,
+                        Default::default(),
                         v2.host.clone(),
                     ))
                 }

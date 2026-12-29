@@ -304,7 +304,7 @@ impl ProxyAdapter for TrustTunnel {
                 self,
                 socket,
                 destination,
-                None,
+                Default::default(),
                 peer.map_or_else(|| self.endpoint.server.clone(), |ip| ip.to_string()),
             ))
         })

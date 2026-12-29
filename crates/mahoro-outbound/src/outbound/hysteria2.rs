@@ -414,7 +414,7 @@ impl ProxyAdapter for Hysteria2 {
                     initial: destination,
                 }),
                 destination,
-                None,
+                Default::default(),
                 session.remote_addr().ip().to_string(),
             ))
         })

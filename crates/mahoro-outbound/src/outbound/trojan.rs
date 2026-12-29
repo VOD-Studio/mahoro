@@ -255,7 +255,7 @@ impl ProxyAdapter for TrojanAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                Default::default(),
                 self.server.clone(),
             ))
         })
