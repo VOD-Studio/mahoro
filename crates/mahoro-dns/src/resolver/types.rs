@@ -91,6 +91,7 @@ pub(super) fn current_query_initiator(default: QueryInitiator) -> QueryInitiator
 #[derive(Default)]
 pub(super) struct Exchange {
     pub(super) cached: bool,
+    pub(super) speculative: bool,
     pub(super) trace_enabled: bool,
     pub(super) trace_upstream: Option<String>,
     #[cfg(feature = "embed")]
@@ -244,6 +245,7 @@ pub(crate) fn lowercase(domain: &str) -> Cow<'_, str> {
 
 /// Default per-upstream DNS query timeout.
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_IPV6_TIMEOUT: Duration = Duration::from_millis(100);
 /// Minimum cached TTL (seconds) for positive answers.
 pub(super) const MIN_CACHE_TTL_SECS: u32 = 1;
 /// Maximum cached TTL (seconds) to cap pathological upstream TTLs.
@@ -557,6 +559,8 @@ pub enum CacheAlgorithm {
 pub struct ResolverConfig {
     pub mode: DnsMode,
     pub ipv6: bool,
+    /// Grace period for a late AAAA answer after the A lookup completes.
+    pub ipv6_timeout: Duration,
     /// Global IPv6 setting for locating upstream servers.
     pub bootstrap_ipv6: bool,
     pub prefer_h3: bool,
@@ -584,6 +588,7 @@ impl Default for ResolverConfig {
         Self {
             mode: DnsMode::Normal,
             ipv6: false,
+            ipv6_timeout: DEFAULT_IPV6_TIMEOUT,
             bootstrap_ipv6: false,
             prefer_h3: false,
             tcp_concurrent: false,

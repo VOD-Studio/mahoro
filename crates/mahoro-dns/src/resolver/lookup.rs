@@ -193,12 +193,25 @@ impl DnsResolver {
         if let Some(family) = family {
             return self.query_record(&lowered, family.record_type()).await;
         }
-        let a_res = self.query_record(&lowered, RecordType::A).await;
+        let a = self.query_record(&lowered, RecordType::A);
+        tokio::pin!(a);
         if !self.ipv6_enabled() {
-            return a_res;
+            return a.await;
         }
 
-        let aaaa_res = self.query_record(&lowered, RecordType::AAAA).await;
+        // Start both questions in this request's scope. Only the time *after*
+        // A completes counts against the grace period, even on an A error.
+        let aaaa = self.query_record_inner(&lowered, RecordType::AAAA, true);
+        tokio::pin!(aaaa);
+        let (a_res, aaaa_res) = tokio::select! {
+            v6 = &mut aaaa => (a.await, v6),
+            v4 = &mut a => {
+                let Ok(v6) = tokio::time::timeout(self.config.ipv6_timeout, aaaa).await else {
+                    return v4;
+                };
+                (v4, v6)
+            }
+        };
         match (a_res, aaaa_res) {
             (Ok(mut v4), Ok(v6)) => {
                 v4.ips.extend(v6.ips);
@@ -217,8 +230,17 @@ impl DnsResolver {
         domain: &str,
         record_type: RecordType,
     ) -> Result<ResolveResult, DnsError> {
-        let query = build_query_message(&domain.to_ascii_lowercase(), record_type)?;
-        let (response, from_cache) = self.exchange_cached(&query).await?;
+        self.query_record_inner(domain, record_type, false).await
+    }
+
+    async fn query_record_inner(
+        &self,
+        domain: &str,
+        record_type: RecordType,
+        speculative: bool,
+    ) -> Result<ResolveResult, DnsError> {
+        let query = build_query_message(&lowercase(domain), record_type)?;
+        let (response, from_cache) = self.exchange_cached(&query, speculative).await?;
         let (ips, ttl) = extract_ips_and_ttl(&response, record_type);
         if ips.is_empty() {
             return Err(DnsError::NoAddresses(format!(
@@ -239,7 +261,7 @@ impl DnsResolver {
     /// Fetches the ECH parameter of an HTTPS record without applying address overlays.
     pub async fn resolve_ech(&self, name: &str) -> Result<Vec<u8>, DnsError> {
         let query = build_query_message(&name.to_ascii_lowercase(), RecordType::HTTPS)?;
-        let (response, _) = self.exchange_cached(&query).await?;
+        let (response, _) = self.exchange_cached(&query, false).await?;
         response
             .answers
             .into_iter()
@@ -267,6 +289,7 @@ impl DnsResolver {
     ) -> ControlFlow<Result<Message, DnsError>, ServiceQuery> {
         let state = Exchange {
             cached: false,
+            speculative: false,
             trace_enabled: false,
             trace_upstream: None,
             #[cfg(feature = "embed")]
@@ -682,13 +705,20 @@ impl DnsResolver {
 
     /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
     pub async fn exchange_upstream(&self, req: &Message) -> Result<Message, DnsError> {
-        self.exchange_cached(req)
+        self.exchange_cached(req, false)
             .await
             .map(|(response, _)| response)
     }
 
-    async fn exchange_cached(&self, req: &Message) -> Result<(Message, bool), DnsError> {
-        let mut state = Exchange::default();
+    async fn exchange_cached(
+        &self,
+        req: &Message,
+        speculative: bool,
+    ) -> Result<(Message, bool), DnsError> {
+        let mut state = Exchange {
+            speculative,
+            ..Default::default()
+        };
         let conn_trace_start = if mahoro_common::conn_trace::is_active() {
             state.trace_enabled = true;
             Some(std::time::Instant::now())
@@ -838,7 +868,10 @@ impl DnsResolver {
         let result = if req.signature.is_some() {
             prepare()().await.map(|answer| (answer, false))
         } else {
-            upstream.cache.exchange_answer(question, prepare).await
+            upstream
+                .cache
+                .exchange_answer(question, state.speculative, prepare)
+                .await
         };
         if !matches!(&result, Ok((_, true)))
             && let Some(observer) = self

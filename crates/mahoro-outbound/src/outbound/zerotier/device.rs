@@ -248,6 +248,7 @@ impl Device {
         self: &Arc<Self>,
         nameservers: &[NameServer],
         ipv6: bool,
+        ipv6_timeout: std::time::Duration,
     ) -> io::Result<DnsResolver> {
         if self.stopped.is_cancelled() {
             return Err(closed());
@@ -257,6 +258,7 @@ impl Device {
         let bootstrap = Arc::new(DnsResolver::new(ResolverConfig {
             ipv6,
             bootstrap_ipv6: ipv6,
+            ipv6_timeout,
             ..Default::default()
         }));
         let route = Arc::new(DnsRoute {
@@ -567,7 +569,7 @@ mod tests {
         listener.send_to(b"seed", source).await.unwrap();
         let port = source_port(&packet(&mut from_server).await);
         let nameservers = [NameServer::parse(&format!("10.5.0.2:{port}")).unwrap()];
-        let resolver = device.resolver(&nameservers, false).unwrap();
+        let resolver = device.resolver(&nameservers, false, TIMEOUT).unwrap();
         assert!(nameservers[0].tag.is_none());
         assert!(
             resolver
@@ -606,7 +608,7 @@ mod tests {
         let result = timeout(TIMEOUT, query).await.unwrap().unwrap().unwrap();
         assert_eq!(result.ips, ["10.5.0.42".parse::<IpAddr>().unwrap()]);
         device.close();
-        assert!(device.resolver(&nameservers, false).is_err());
+        assert!(device.resolver(&nameservers, false, TIMEOUT).is_err());
     }
 
     #[tokio::test]

@@ -166,9 +166,11 @@ impl Running {
         let (retry, receive) = mpsc::channel(1);
         let (finished, done) = watch::channel(false);
         let closed = CancellationToken::new();
+        let ipv6_timeout = context.resolver.ipv6_timeout();
         let context = PooledDialContext::new(context);
         let worker = Worker {
             profile,
+            ipv6_timeout,
             context: context.clone(),
             closed: closed.clone(),
             finished,
@@ -225,6 +227,7 @@ impl mahoro_zerotier_transport::Node for Input {
 
 struct Worker {
     profile: Arc<Profile>,
+    ipv6_timeout: Duration,
     context: PooledDialContext,
     closed: CancellationToken,
     finished: watch::Sender<bool>,
@@ -485,6 +488,7 @@ impl Profile {
         &self,
         config: &Config,
         device: &Arc<Device>,
+        ipv6_timeout: Duration,
     ) -> io::Result<Option<Arc<DnsResolver>>> {
         if !self.remote_dns {
             return Ok(None);
@@ -519,7 +523,7 @@ impl Profile {
             .iter()
             .any(|network| network.addr().is_ipv6());
         device
-            .resolver(nameservers, ipv6)
+            .resolver(nameservers, ipv6, ipv6_timeout)
             .map(|dns| Some(Arc::new(dns)))
     }
 }

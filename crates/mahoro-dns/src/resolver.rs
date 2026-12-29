@@ -120,6 +120,9 @@ impl DnsResolver {
     }
 
     fn build(mut config: ResolverConfig, implicit_system: bool) -> Self {
+        if config.ipv6_timeout.is_zero() {
+            config.ipv6_timeout = types::DEFAULT_IPV6_TIMEOUT;
+        }
         #[cfg(feature = "embed")]
         if let Some(hosts) = Arc::get_mut(&mut config.hosts) {
             hosts.enable_updates();
@@ -357,6 +360,7 @@ impl DnsResolver {
         let mut resolver = Self::with_bootstrap(
             ResolverConfig {
                 ipv6: config.ipv6,
+                ipv6_timeout: config.ipv6_timeout,
                 tcp_concurrent: self.tcp_concurrent.load(Ordering::Relaxed),
                 nameservers,
                 policy,
@@ -373,6 +377,11 @@ impl DnsResolver {
         resolver.system_dns = self.system_dns.clone();
         resolver.initiator = _initiator;
         Some(Box::new(resolver))
+    }
+
+    /// Dual-stack grace period for independent overlay resolvers.
+    pub fn ipv6_timeout(&self) -> std::time::Duration {
+        self.config.ipv6_timeout
     }
 
     pub fn direct(&self) -> Option<&Self> {
@@ -397,6 +406,7 @@ impl DnsResolver {
             ResolverConfig {
                 nameservers: servers,
                 ipv6,
+                ipv6_timeout: self.config.ipv6_timeout,
                 hosts: self.config.hosts.clone(),
                 tls_options: self.config.tls_options.clone(),
                 ..ResolverConfig::default()

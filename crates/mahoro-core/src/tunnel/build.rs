@@ -447,6 +447,7 @@ impl Tunnel {
         let dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
+            ipv6_timeout: std::time::Duration::from_millis(raw.dns.ipv6_timeout.into()),
             bootstrap_ipv6: raw.ipv6,
             prefer_h3: raw.dns.prefer_h3,
             tcp_concurrent: raw.tcp_concurrent,

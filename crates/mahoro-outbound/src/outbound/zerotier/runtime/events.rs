@@ -85,7 +85,9 @@ impl Worker {
         {
             // A policy, route or DNS update keeps the device and all open
             // streams. The route table still rechecks every packet write.
-            let dns = self.profile.resolver(&config, &active.stack.device)?;
+            let dns = self
+                .profile
+                .resolver(&config, &active.stack.device, self.ipv6_timeout)?;
             state
                 .link
                 .apply_network_config(&config.link, &mut state.node)
@@ -97,7 +99,7 @@ impl Worker {
         }
         let (device, output) = Device::open(&config, self.profile.congestion)
             .map_err(|error| io::Error::other(format!("create ZeroTier stack device: {error}")))?;
-        let dns = self.profile.resolver(&config, &device)?;
+        let dns = self.profile.resolver(&config, &device, self.ipv6_timeout)?;
         state
             .link
             .apply_network_config(&config.link, &mut state.node)

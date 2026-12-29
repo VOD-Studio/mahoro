@@ -55,12 +55,11 @@ impl From<Message> for WireAnswer {
 }
 
 type PendingResult = Result<Arc<WireAnswer>, Arc<DnsError>>;
-type PendingQuery = watch::Receiver<Option<PendingResult>>;
 type PendingSender = watch::Sender<Option<PendingResult>>;
 
 #[derive(Debug)]
 struct InFlight {
-    query: PendingQuery,
+    result: PendingSender,
     shared: bool,
 }
 
@@ -69,37 +68,51 @@ struct InFlight {
 struct Producer {
     cache: Arc<WireCache>,
     key: Query,
-    request: Option<PendingQuery>,
+    active: bool,
     result: PendingSender,
 }
 
 impl Producer {
     fn publish(&mut self, answer: PendingResult, may_retry: bool) -> bool {
-        let request = self.request.take().expect("active DNS flight");
-        let next = self.cache.finish(&self.key, &request, &answer, may_retry);
-        drop(request);
+        let next = self
+            .cache
+            .finish(&self.key, &self.result, &answer, may_retry);
         self.result.send_replace(Some(answer));
-        if let Some((result, request)) = next {
+        self.active = next.is_some();
+        if let Some(result) = next {
             self.result = result;
-            self.request = Some(request);
-            true
-        } else {
-            false
+        }
+        self.active
+    }
+
+    fn remove(&self, state: &mut State) {
+        if state
+            .pending
+            .get(&self.key)
+            .is_some_and(|flight| flight.result.same_channel(&self.result))
+        {
+            state.pending.remove(&self.key);
+        }
+    }
+
+    async fn abandoned(&mut self) {
+        loop {
+            self.result.closed().await;
+            // A new waiter can subscribe between the wakeup and the lock.
+            let mut state = self.cache.0.lock();
+            if self.result.is_closed() {
+                self.remove(&mut state);
+                self.active = false;
+                return;
+            }
         }
     }
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
-        if let Some(request) = &self.request {
-            let mut state = self.cache.0.lock();
-            if state
-                .pending
-                .get(&self.key)
-                .is_some_and(|flight| flight.query.same_channel(request))
-            {
-                state.pending.remove(&self.key);
-            }
+        if self.active {
+            self.remove(&mut self.cache.0.lock());
         }
     }
 }
@@ -678,7 +691,7 @@ impl WireCache {
     where
         F: Future<Output = Result<Message, DnsError>> + Send + 'static,
     {
-        self.exchange_inner(query, || (fetch(), None::<fn() -> F>))
+        self.exchange_inner(query, false, || (fetch(), None::<fn() -> F>))
             .await
             .map(|(answer, cached)| (answer.message, cached))
     }
@@ -695,7 +708,7 @@ impl WireCache {
         F: Future<Output = Result<Message, DnsError>> + Send + 'static,
         R: Fn() -> F + Send + 'static,
     {
-        self.exchange_answer(query, prepare)
+        self.exchange_answer(query, false, prepare)
             .await
             .map(|(answer, cached)| (answer.message, cached))
     }
@@ -703,6 +716,7 @@ impl WireCache {
     pub(crate) async fn exchange_answer<F, R, T>(
         self: &Arc<Self>,
         query: &Query,
+        speculative: bool,
         prepare: impl FnOnce() -> R,
     ) -> Result<(WireAnswer, bool), DnsError>
     where
@@ -710,7 +724,7 @@ impl WireCache {
         R: Fn() -> F + Send + 'static,
         T: Into<WireAnswer>,
     {
-        self.exchange_inner(query, || {
+        self.exchange_inner(query, speculative, || {
             let fetch = prepare();
             (fetch(), Some(fetch))
         })
@@ -720,6 +734,7 @@ impl WireCache {
     async fn exchange_inner<F, R, T>(
         self: &Arc<Self>,
         query: &Query,
+        speculative: bool,
         prepare: impl FnOnce() -> (F, Option<R>),
     ) -> Result<(WireAnswer, bool), DnsError>
     where
@@ -794,32 +809,38 @@ impl WireCache {
                 Some(entry) if !pause_background => Some((entry, now)),
                 _ => None,
             };
-            let pending = if let Some(pending) = state.pending.get_mut(query) {
-                pending.shared = true;
-                pending.query.clone()
+            // Only real waiters hold receivers. A late AAAA producer cannot
+            // outlive its last waiter, or admit a new one after cancellation.
+            let pending = if let Some(flight) = state.pending.get_mut(query) {
+                flight.shared = true;
+                flight.result.subscribe()
             } else {
                 let (result, pending) = watch::channel(None);
                 let (upstream, retry) = prepare();
+                let cancel_on_idle = speculative && stale.is_none();
                 let mut producer = Producer {
                     cache: self.clone(),
                     key: query.clone(),
-                    request: Some(pending.clone()),
-                    result,
+                    active: true,
+                    result: result.clone(),
                 };
                 state.pending.insert(
                     query.clone(),
                     InFlight {
-                        query: pending.clone(),
+                        result,
                         shared: false,
                     },
                 );
                 // A shutting-down runtime can drop the task inside spawn.
                 drop(state);
                 tokio::spawn(async move {
-                    let answer = upstream
-                        .await
-                        .map(|value| Arc::new(value.into()))
-                        .map_err(Arc::new);
+                    let answer = tokio::select! {
+                        biased;
+                        _ = producer.abandoned(), if cancel_on_idle => return,
+                        answer = upstream => answer,
+                    }
+                    .map(|value| Arc::new(value.into()))
+                    .map_err(Arc::new);
                     if producer.publish(answer, retry.is_some())
                         && let Some(fetch) = retry
                     {
@@ -854,22 +875,22 @@ impl WireCache {
     fn finish(
         &self,
         key: &Query,
-        request: &PendingQuery,
+        request: &PendingSender,
         answer: &PendingResult,
         may_retry: bool,
-    ) -> Option<(PendingSender, PendingQuery)> {
+    ) -> Option<PendingSender> {
         let mut state = self.0.lock();
         let may_retry = may_retry && !state.pause_background;
         let pending = state.pending.get_mut(key)?;
-        if !pending.query.same_channel(request) {
+        if !pending.result.same_channel(request) {
             return None;
         }
         if may_retry && answer.is_err() && !pending.shared {
             // Publish the new singleflight channel before waking the first
             // caller. Any subsequent miss can then join the retry.
-            let (sender, query) = watch::channel(None);
-            pending.query = query.clone();
-            return Some((sender, query));
+            let (sender, _) = watch::channel(None);
+            pending.result = sender.clone();
+            return Some(sender);
         }
         let (key, _) = state.pending.remove_entry(key)?;
         if let Ok(answer) = answer {
