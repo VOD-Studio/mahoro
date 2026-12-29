@@ -1,6 +1,8 @@
 //! The IP layer: packets come in, are checked and sorted by where they go; packets go out
 //! with the header and the route they need.
 
+#[cfg(test)]
+mod checksum_tests;
 mod forward;
 pub mod hook;
 pub(crate) mod icmp;
@@ -753,13 +755,15 @@ fn header_len(dst: IpAddr) -> usize {
 
 /// Finishes a partial checksum of a packet in pieces: `start` and `offset` count from the
 /// start of `head`.
-fn complete_checksum(head: &mut [u8], body: &[Bytes], start: usize, offset: usize) {
+fn complete_checksum(head: &mut [u8], body: &[Bytes], start: usize, offset: usize, protocol: u8) {
     let mut sum = Sum::ZERO.bytes(&head[start..]);
     for piece in body {
         sum = sum.bytes(piece);
     }
+    // A zero UDP field means no checksum, so a computed zero is sent as all ones (RFC 768).
+    let checksum = if protocol == protocol::UDP { sum.udp_checksum() } else { sum.checksum() };
     let at = start + offset;
-    head[at..at + 2].copy_from_slice(&sum.checksum().to_be_bytes());
+    head[at..at + 2].copy_from_slice(&checksum.to_be_bytes());
 }
 
 /// Shows a packet the stack is about to send to the hooks. Returns nothing for a packet that
@@ -887,7 +891,7 @@ pub(crate) fn send(context: &mut Context<'_>, path: &Path, mut egress: Egress) -
     let checksum = match egress.checksum {
         Checksum::Partial { start, offset } if iface.offload.checksum => Checksum::Partial { start: start + transport as u16, offset },
         Checksum::Partial { start, offset } => {
-            complete_checksum(&mut head, &egress.body, transport + usize::from(start), usize::from(offset));
+            complete_checksum(&mut head, &egress.body, transport + usize::from(start), usize::from(offset), egress.protocol);
             Checksum::Valid
         }
         other => other,
@@ -952,7 +956,7 @@ fn send_fragments(context: &mut Context<'_>, path: &Path, mut egress: Egress, li
     }
     // The checksum covers the whole payload: it is finished before the payload is cut.
     if let Checksum::Partial { start, offset } = egress.checksum {
-        complete_checksum(&mut egress.header, &egress.body, usize::from(start), usize::from(offset));
+        complete_checksum(&mut egress.header, &egress.body, usize::from(start), usize::from(offset), egress.protocol);
     }
     let transport_len = egress.header.len();
     let total = transport_len + egress.body_len();
