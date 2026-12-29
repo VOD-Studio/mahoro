@@ -190,26 +190,33 @@ impl UdpDispatcher {
     ///
     /// The builder runs only for admitted packets, so callers can defer taking
     /// ownership of a borrowed payload until the partition has room.
+    /// Returns false if the partition could not accept this packet.
     pub fn dispatch<J: FnOnce() + Send + 'static>(
         &self,
         key: UdpDispatchKey,
         build: impl FnOnce() -> J,
-    ) {
-        self.dispatch_with_handoff(key, |_| Some(build()));
+    ) -> bool {
+        self.dispatch_with_handoff(key, |_| Some(build()))
     }
 
     /// The builder may use an idle partition's handoff instead of queuing
     /// work. A busy partition must never be bypassed, even during a reload.
+    /// Both a direct handoff and a queued job count as admission.
     pub fn dispatch_with_handoff<J: FnOnce() + Send + 'static>(
         &self,
         key: UdpDispatchKey,
         build: impl FnOnce(Option<UdpHandoff<'_>>) -> Option<J>,
-    ) {
+    ) -> bool {
         let workers = self.workers.get_or_init(Workers::spawn);
         let index = self.hasher.hash_one(key) as usize % workers.partitions.len();
+        let mut admitted = false;
         if let Some(partition) = workers.partitions[index].upgrade() {
-            partition.enqueue(|offer| build(offer).map(|job| Box::new(job) as Job));
+            partition.enqueue(|offer| {
+                admitted = true;
+                build(offer).map(|job| Box::new(job) as Job)
+            });
         }
+        admitted
     }
 }
 
@@ -287,10 +294,11 @@ mod tests {
             .unwrap();
         let (output, mut received) = tokio::sync::mpsc::unbounded_channel();
         for id in 0..100 {
-            dispatcher.dispatch(a, || {
+            let admitted = dispatcher.dispatch(a, || {
                 let output = output.clone();
                 move || output.send(id).unwrap()
             });
+            assert_eq!(admitted, id < DISPATCH_CAPACITY);
         }
         dispatcher.dispatch(b, || {
             let output = output.clone();

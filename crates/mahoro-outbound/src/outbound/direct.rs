@@ -251,6 +251,7 @@ impl DatagramRelay {
             if peer == self.address {
                 return Ok(size);
             }
+            mahoro_common::notes::udp(|udp| udp.filtered_peers += 1);
         }
     }
 }
