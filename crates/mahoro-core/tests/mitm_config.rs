@@ -515,3 +515,61 @@ scripts:
         .is_err()
     );
 }
+
+#[cfg(feature = "mitm-script")]
+#[test]
+fn validates_shadowrocket_srmodule_jq_and_unicode_modules_without_id_collisions() {
+    use mahoro_core::config::{
+        compile_mitm_rules, compiled_module_to_raw_map_locals, compiled_module_to_raw_rewrites,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("moyu.srmodule"),
+        r#"#!name=墨鱼去广告模块
+[MITM]
+hostname = %APPEND% api.moyu.test:8444, 2402:4e00:1200:ed00:0:9089:6dac:96b6
+[Body Rewrite]
+http-response-jq ^https://api\.moyu\.test/feed 'del(.ads)'
+[Script]
+dup.js = type=http-response, pattern=^https://api\.moyu\.test/a, requires-body=1, max-size=0, script-path=https://127.0.0.1:1/dup.js
+dup.js = type=http-response, pattern=^https://api\.moyu\.test/b, requires-body=1, max-size=-1, script-path=https://127.0.0.1:1/dup.js
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("weibo.module"),
+        r#"#!name=微博去广告模块
+[URL Rewrite]
+^https://api\.weibo\.test/ad _ reject-tinygif
+"#,
+    )
+    .unwrap();
+
+    let cfg = parse_and_validate_at(
+        r#"
+modules:
+  - name: 墨鱼去广告模块
+    path: moyu.srmodule
+  - name: 微博去广告模块
+    path: weibo.module
+"#
+        .as_bytes(),
+        home.path(),
+    )
+    .expect("validate chinese srmodule + module");
+    assert_eq!(cfg.modules.len(), 2);
+
+    let mut rewrites = Vec::new();
+    let mut map_locals = Vec::new();
+    for m in &cfg.modules {
+        if let mahoro_core::config::ValidatedModuleSource::Local { compiled, .. } = &m.source {
+            rewrites.extend(compiled_module_to_raw_rewrites(compiled));
+            map_locals.extend(compiled_module_to_raw_map_locals(compiled));
+        }
+    }
+    assert_eq!(rewrites.len(), 2);
+    assert_eq!(rewrites[0].action, "response-body-jq");
+    compile_mitm_rules(&rewrites, &map_locals, 1024 * 1024, None)
+        .expect("merged Chinese modules must compile without rule ID collisions");
+}

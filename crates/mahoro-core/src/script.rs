@@ -586,10 +586,14 @@ pub async fn resolve_modules_and_scripts(
     let mut module_hosts: BTreeMap<String, String> = BTreeMap::new();
     let mut module_summaries: Vec<ModuleSummary> = Vec::with_capacity(validated_modules.len());
 
-    // First resolve native scripts (including any remote `script-path` URLs).
+    // First resolve native scripts (including any remote `script-path` URLs), deduplicating
+    // identical `(url, sha256)` fetches across modules that reuse one script across many URLs.
+    let mut fetched_scripts: std::collections::HashMap<(String, Option<String>), String> =
+        std::collections::HashMap::new();
     let mut resolved_scripts: Vec<ResolvedScript> = Vec::new();
     for rule in validated_scripts {
-        let resolved = resolve_single_script(home, &assets, rule, None).await?;
+        let resolved =
+            resolve_single_script(home, &assets, rule, None, &mut fetched_scripts).await?;
         resolved_scripts.push(resolved);
     }
 
@@ -689,7 +693,14 @@ pub async fn resolve_modules_and_scripts(
 
         let mut mod_script_count = 0usize;
         for rule in &validated_mod_scripts {
-            let resolved = resolve_single_script(home, &assets, rule, Some(&module.name)).await?;
+            let resolved = resolve_single_script(
+                home,
+                &assets,
+                rule,
+                Some(&module.name),
+                &mut fetched_scripts,
+            )
+            .await?;
             resolved_scripts.push(resolved);
             mod_script_count += 1;
         }
@@ -744,6 +755,7 @@ async fn resolve_single_script(
     assets: &MitmAssetLoader<'_>,
     rule: &ValidatedScriptRule,
     module: Option<&str>,
+    fetched_scripts: &mut std::collections::HashMap<(String, Option<String>), String>,
 ) -> Result<ResolvedScript, String> {
     match &rule.source {
         ValidatedScriptSource::Ready { source_label, code } => Ok(ResolvedScript {
@@ -753,6 +765,15 @@ async fn resolve_single_script(
             code: code.clone(),
         }),
         ValidatedScriptSource::Remote { url, sha256 } => {
+            let dedup_key = (url.clone(), sha256.clone());
+            if let Some(cached_code) = fetched_scripts.get(&dedup_key) {
+                return Ok(ResolvedScript {
+                    rule: rule.clone(),
+                    source_label: url.clone(),
+                    module: module.map(str::to_owned),
+                    code: cached_code.clone(),
+                });
+            }
             let cache_path = home
                 .join("scripts")
                 .join(format!("{}.js", sanitize_cache_stem(&rule.name)));
@@ -771,6 +792,7 @@ async fn resolve_single_script(
                     rule.name
                 )
             })?;
+            fetched_scripts.insert(dedup_key, code.clone());
             Ok(ResolvedScript {
                 rule: rule.clone(),
                 source_label: url.clone(),
@@ -779,6 +801,15 @@ async fn resolve_single_script(
             })
         }
     }
+}
+
+fn fnv1a_48_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0xffff_ffff_ffff)
 }
 
 fn sanitize_cache_stem(name: &str) -> String {
@@ -791,10 +822,15 @@ fn sanitize_cache_stem(name: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "item".to_owned()
-    } else {
+    if name.is_ascii() && !trimmed.is_empty() {
         trimmed.to_owned()
+    } else {
+        let suffix = fnv1a_48_hex(name);
+        if trimmed.is_empty() {
+            format!("item_{suffix}")
+        } else {
+            format!("{trimmed}_{suffix}")
+        }
     }
 }
 
@@ -804,7 +840,11 @@ fn infer_module_ext(url: &str) -> &'static str {
         .next()
         .unwrap_or(url)
         .to_ascii_lowercase();
-    if clean.ends_with(".plugin") || clean.ends_with(".lpx") {
+    if clean.ends_with(".srmodule") {
+        "srmodule"
+    } else if clean.ends_with(".module") {
+        "module"
+    } else if clean.ends_with(".plugin") || clean.ends_with(".lpx") {
         "plugin"
     } else if clean.ends_with(".stoverride") || clean.ends_with(".yaml") || clean.ends_with(".yml")
     {

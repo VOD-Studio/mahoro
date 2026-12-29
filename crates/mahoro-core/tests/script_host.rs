@@ -437,3 +437,121 @@ async fn http_client_routes_anti_recursively_verifies_tls_supports_binary_policy
 
     origin_task.abort();
 }
+
+#[tokio::test]
+async fn resolve_modules_deduplicates_remote_script_fetches_and_isolates_unicode_caches() {
+    use mahoro_core::config::parse_and_validate_at;
+    use mahoro_core::script::{MitmAssetPolicy, resolve_modules_and_scripts};
+
+    let script_hits = Arc::new(AtomicUsize::new(0));
+    let script_hits_srv = Arc::clone(&script_hits);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&script_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/moyu.srmodule" => format!(
+                        "#!name=墨鱼去广告模块\n\
+                         [Body Rewrite]\n\
+                         http-response-jq ^https://api\\.moyu\\.test/a 'del(.ad)'\n\
+                         [Script]\n\
+                         shared.js = type=http-response, pattern=^https://api\\.moyu\\.test/1, requires-body=1, max-size=0, script-path=http://{addr}/shared.js\n\
+                         shared.js = type=http-response, pattern=^https://api\\.moyu\\.test/2, requires-body=1, max-size=0, script-path=http://{addr}/shared.js\n\
+                         shared.js = type=http-response, pattern=^https://api\\.moyu\\.test/3, requires-body=1, max-size=-1, script-path=http://{addr}/shared.js\n"
+                    ),
+                    "/weibo.module" => "#!name=微博去广告模块\n\
+                         [URL Rewrite]\n\
+                         ^https://api\\.weibo\\.test/ad _ reject\n"
+                        .to_owned(),
+                    "/shared.js" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "$done({});".to_owned()
+                    }
+                    _ => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        "modules:\n\
+         \x20 - name: 墨鱼去广告模块\n\
+         \x20   url: http://{addr}/moyu.srmodule\n\
+         \x20 - name: 微博去广告模块\n\
+         \x20   url: http://{addr}/weibo.module\n"
+    );
+    let validated = parse_and_validate_at(yaml.as_bytes(), home.path()).unwrap();
+
+    let tunnel = Arc::new(Tunnel::new(
+        TunnelMode::Direct,
+        Arc::new(DnsResolver::new(ResolverConfig::default())),
+        Arc::new(Dialer::new(DialOptions::default())),
+        ConnectionManager::new(),
+        None,
+    ));
+    tunnel.insert_proxy(Arc::new(mahoro_outbound::outbound::DirectAdapter::new()));
+
+    let bundle = resolve_modules_and_scripts(
+        home.path(),
+        &validated.raw,
+        &validated.modules,
+        &validated.scripts,
+        &tunnel,
+        None,
+        MitmAssetPolicy::Revalidate,
+    )
+    .await
+    .expect("resolve remote chinese srmodule + module");
+
+    assert_eq!(bundle.scripts.len(), 3);
+    assert_eq!(
+        script_hits.load(Ordering::SeqCst),
+        1,
+        "shared remote script-path URL must only be fetched once per resolve pass"
+    );
+    assert_eq!(bundle.rewrites.len(), 2);
+    assert_ne!(bundle.rewrites[0].id, bundle.rewrites[1].id);
+
+    // Distinct non-ASCII modules must save to distinct cache files with preserved extensions.
+    let cached: Vec<String> = std::fs::read_dir(home.path().join("modules"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        cached.len(),
+        2,
+        "expected 2 distinct module cache files, got {cached:?}"
+    );
+    assert!(cached.iter().any(|f| f.ends_with(".srmodule")));
+    assert!(cached.iter().any(|f| f.ends_with(".module")));
+
+    server.abort();
+}

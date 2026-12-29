@@ -20,7 +20,13 @@ impl ModuleFormat {
     /// Parses an explicit `format:` override case-insensitively.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "sgmodule" | "surge" | "surge-module" => Ok(Self::Sgmodule),
+            "sgmodule"
+            | "surge"
+            | "surge-module"
+            | "srmodule"
+            | "module"
+            | "shadowrocket"
+            | "shadowrocket-module" => Ok(Self::Sgmodule),
             "plugin" | "loon" | "loon-plugin" | "lpx" => Ok(Self::LoonPlugin),
             "stash" | "stash-override" | "stoverride" | "yaml" | "yml" => Ok(Self::StashOverride),
             other => Err(format!(
@@ -48,7 +54,10 @@ impl ModuleFormat {
                 .next()
                 .unwrap_or(hint)
                 .to_ascii_lowercase();
-            if clean.ends_with(".sgmodule") {
+            if clean.ends_with(".sgmodule")
+                || clean.ends_with(".srmodule")
+                || clean.ends_with(".module")
+            {
                 return Self::Sgmodule;
             }
             if clean.ends_with(".plugin") || clean.ends_with(".lpx") {
@@ -60,6 +69,7 @@ impl ModuleFormat {
             }
         }
 
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut has_ini_section = false;
         let mut has_sg_markers = false;
         let mut has_loon_markers = false;
@@ -218,6 +228,33 @@ impl CompiledModule {
             directive: directive.into(),
             reason: reason.into(),
         });
+    }
+
+    /// Appends a compiled script, deterministically suffixing duplicate names (`#2`, `#3`, ...)
+    /// so real-world Surge/Shadowrocket modules that reuse one script name across multiple URL
+    /// patterns pass downstream unique-name validation.
+    fn push_script(&mut self, mut script: CompiledModuleScript) {
+        if self
+            .scripts
+            .iter()
+            .any(|existing| existing.name == script.name)
+        {
+            let base = script.name.clone();
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base}#{suffix}");
+                if !self
+                    .scripts
+                    .iter()
+                    .any(|existing| existing.name == candidate)
+                {
+                    script.name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        self.scripts.push(script);
     }
 
     /// Renders a human-auditable kernel-native YAML summary for `mahoro module inspect`.
@@ -406,6 +443,7 @@ fn compile_sgmodule(
     content: &str,
     user_args: &BTreeMap<String, String>,
 ) -> Result<CompiledModule, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut out = CompiledModule::new(name_hint.to_owned(), ModuleFormat::Sgmodule);
 
     // First pass: extract header metadata (`#!name`, `#!desc`, `#!arguments`).
@@ -440,49 +478,64 @@ fn compile_sgmodule(
         {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            if !matches!(
-                section.as_str(),
-                "general"
-                    | "mitm"
-                    | "url rewrite"
-                    | "header rewrite"
-                    | "body rewrite"
-                    | "map local"
-                    | "rule"
-                    | "host"
-                    | "script"
-            ) {
-                out.warn(
-                    line_no,
-                    trimmed,
-                    format!("unsupported Surge module section [{section}]"),
-                );
+        // Interpolate `{{{arg}}}` before evaluating comment prefixes or `[Section]` headers
+        // because real Surge/Shadowrocket modules toggle directives/sections via argument values
+        // such as `# ...` or `[General]`.
+        let interpolated = interpolate_args(trimmed, &out.resolved_arguments, true);
+        for sub_line in interpolated.lines() {
+            let line = sub_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with("//")
+            {
+                continue;
             }
-            continue;
-        }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if !matches!(
+                    section.as_str(),
+                    "general"
+                        | "mitm"
+                        | "url rewrite"
+                        | "header rewrite"
+                        | "body rewrite"
+                        | "map local"
+                        | "rule"
+                        | "host"
+                        | "script"
+                ) {
+                    out.warn(
+                        line_no,
+                        line,
+                        format!("unsupported Surge module section [{section}]"),
+                    );
+                }
+                continue;
+            }
 
-        let line = interpolate_args(trimmed, &out.resolved_arguments, true);
-        match section.as_str() {
-            "" => {
-                out.warn(line_no, &line, "directive outside any [Section] header");
-            }
-            "general" => parse_sg_general_line(&mut out, line_no, &line),
-            "mitm" => parse_mitm_line(&mut out, line_no, &line),
-            "url rewrite" => {
-                parse_url_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq, false)
-            }
-            "header rewrite" => {
-                parse_header_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq)
-            }
-            "body rewrite" => parse_body_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq),
-            "map local" => parse_map_local_line(&mut out, line_no, &line, &mut map_seq),
-            "rule" => parse_rule_line(&mut out, line_no, &line),
-            "host" => parse_host_line(&mut out, line_no, &line),
-            "script" => parse_sg_script_line(&mut out, line_no, &line),
-            _ => {
-                // Already warned on section header.
+            match section.as_str() {
+                "" => {
+                    out.warn(line_no, line, "directive outside any [Section] header");
+                }
+                "general" => parse_sg_general_line(&mut out, line_no, line),
+                "mitm" => parse_mitm_line(&mut out, line_no, line),
+                "url rewrite" => {
+                    parse_url_rewrite_line(&mut out, line_no, line, &mut rewrite_seq, false)
+                }
+                "header rewrite" => {
+                    parse_header_rewrite_line(&mut out, line_no, line, &mut rewrite_seq)
+                }
+                "body rewrite" => {
+                    parse_body_rewrite_line(&mut out, line_no, line, &mut rewrite_seq)
+                }
+                "map local" => parse_map_local_line(&mut out, line_no, line, &mut map_seq),
+                "rule" => parse_rule_line(&mut out, line_no, line, &mut rewrite_seq),
+                "host" => parse_host_line(&mut out, line_no, line),
+                "script" => parse_sg_script_line(&mut out, line_no, line),
+                _ => {
+                    // Already warned on section header.
+                }
             }
         }
     }
@@ -517,6 +570,7 @@ fn compile_loon_plugin(
     content: &str,
     user_args: &BTreeMap<String, String>,
 ) -> Result<CompiledModule, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut out = CompiledModule::new(name_hint.to_owned(), ModuleFormat::LoonPlugin);
 
     // First pass: extract `#!` metadata and `[Argument]` defaults.
@@ -573,51 +627,66 @@ fn compile_loon_plugin(
         {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            if !matches!(
-                section.as_str(),
-                "argument"
-                    | "mitm"
-                    | "rewrite"
-                    | "url rewrite"
-                    | "header rewrite"
-                    | "body rewrite"
-                    | "map local"
-                    | "rule"
-                    | "host"
-                    | "script"
-            ) {
-                out.warn(
-                    line_no,
-                    trimmed,
-                    format!("unsupported Loon plugin section [{section}]"),
-                );
-            }
+        if section == "argument" && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
             continue;
         }
+        let interpolated = interpolate_args(trimmed, &out.resolved_arguments, false);
+        for sub_line in interpolated.lines() {
+            let line = sub_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with("//")
+            {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if !matches!(
+                    section.as_str(),
+                    "argument"
+                        | "mitm"
+                        | "rewrite"
+                        | "url rewrite"
+                        | "header rewrite"
+                        | "body rewrite"
+                        | "map local"
+                        | "rule"
+                        | "host"
+                        | "script"
+                ) {
+                    out.warn(
+                        line_no,
+                        line,
+                        format!("unsupported Loon plugin section [{section}]"),
+                    );
+                }
+                continue;
+            }
 
-        if section == "argument" {
-            continue;
-        }
-        let line = interpolate_args(trimmed, &out.resolved_arguments, false);
-        match section.as_str() {
-            "" => {
-                out.warn(line_no, &line, "directive outside any [Section] header");
+            if section == "argument" {
+                continue;
             }
-            "mitm" => parse_mitm_line(&mut out, line_no, &line),
-            "rewrite" | "url rewrite" => {
-                parse_loon_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq, &mut map_seq)
+            match section.as_str() {
+                "" => {
+                    out.warn(line_no, line, "directive outside any [Section] header");
+                }
+                "mitm" => parse_mitm_line(&mut out, line_no, line),
+                "rewrite" | "url rewrite" => {
+                    parse_loon_rewrite_line(&mut out, line_no, line, &mut rewrite_seq, &mut map_seq)
+                }
+                "header rewrite" => {
+                    parse_header_rewrite_line(&mut out, line_no, line, &mut rewrite_seq)
+                }
+                "body rewrite" => {
+                    parse_body_rewrite_line(&mut out, line_no, line, &mut rewrite_seq)
+                }
+                "map local" => parse_map_local_line(&mut out, line_no, line, &mut map_seq),
+                "rule" => parse_rule_line(&mut out, line_no, line, &mut rewrite_seq),
+                "host" => parse_host_line(&mut out, line_no, line),
+                "script" => parse_loon_script_line(&mut out, line_no, line),
+                _ => {}
             }
-            "header rewrite" => {
-                parse_header_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq)
-            }
-            "body rewrite" => parse_body_rewrite_line(&mut out, line_no, &line, &mut rewrite_seq),
-            "map local" => parse_map_local_line(&mut out, line_no, &line, &mut map_seq),
-            "rule" => parse_rule_line(&mut out, line_no, &line),
-            "host" => parse_host_line(&mut out, line_no, &line),
-            "script" => parse_loon_script_line(&mut out, line_no, &line),
-            _ => {}
         }
     }
 
@@ -633,6 +702,7 @@ fn compile_stash_override(
     content: &str,
     user_args: &BTreeMap<String, String>,
 ) -> Result<CompiledModule, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let val: serde_json::Value =
         serde_saphyr::from_str(content).map_err(|e| format!("invalid Stash YAML override: {e}"))?;
     let Some(root) = val.as_object() else {
@@ -690,7 +760,12 @@ fn compile_stash_override(
                     for item in arr {
                         if let Some(r) = item.as_str() {
                             let interpolated = interpolate_args(r, &out.resolved_arguments, true);
-                            parse_rule_line(&mut out, find_yaml_line(content, r), &interpolated);
+                            parse_rule_line(
+                                &mut out,
+                                find_yaml_line(content, r),
+                                &interpolated,
+                                &mut rewrite_seq,
+                            );
                         }
                     }
                 }
@@ -907,7 +982,7 @@ fn parse_stash_script_obj(
         .map(|s| interpolate_args(s, &out.resolved_arguments, true))
         .unwrap_or_default();
 
-    out.scripts.push(CompiledModuleScript {
+    out.push_script(CompiledModuleScript {
         name: scoped_script_name(&out.name, &name),
         script_type,
         enabled: obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -925,7 +1000,8 @@ fn parse_stash_script_obj(
             .unwrap_or(false),
         max_size: obj
             .get("max-size")
-            .and_then(|v| v.as_u64())
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n > 0)
             .and_then(|n| usize::try_from(n).ok()),
         binary_body_mode: obj
             .get("binary-mode")
@@ -977,7 +1053,7 @@ fn parse_stash_cron(
             );
             continue;
         }
-        out.scripts.push(CompiledModuleScript {
+        out.push_script(CompiledModuleScript {
             name: scoped_script_name(&out.name, &name),
             script_type: "cron".to_owned(),
             enabled: obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -1039,7 +1115,7 @@ fn split_mitm_host_directive(raw: &str) -> (bool, Vec<String>) {
     }
     let hosts = trimmed
         .split(',')
-        .map(str::trim)
+        .map(|s| s.split('#').next().unwrap_or(s).trim())
         .filter(|s| !s.is_empty() && *s != "%APPEND%" && *s != "%INSERT%")
         .map(str::to_owned)
         .collect();
@@ -1268,76 +1344,121 @@ fn parse_header_rewrite_line(
 
 fn parse_body_rewrite_line(out: &mut CompiledModule, line_no: usize, line: &str, seq: &mut usize) {
     let tokens = split_whitespace_respecting_quotes(line);
-    if tokens.len() < 4 {
+    if tokens.len() < 3 {
         out.warn(line_no, line, "malformed [Body Rewrite] directive");
         return;
     }
-    let action = match tokens[0].to_ascii_lowercase().as_str() {
-        "http-request" => "request-body",
-        "http-response" => "response-body",
+    match tokens[0].to_ascii_lowercase().as_str() {
+        "http-request-jq" | "http-response-jq" => {
+            let action = if tokens[0].eq_ignore_ascii_case("http-request-jq") {
+                "request-body-jq"
+            } else {
+                "response-body-jq"
+            };
+            let expr = if tokens.len() == 3 {
+                unquote(&tokens[2])
+            } else {
+                unquote(&tokens[2..].join(" "))
+            };
+            if let Err(err) = mahoro_mitm::jq::CompiledJq::compile(&expr) {
+                out.warn(
+                    line_no,
+                    line,
+                    format!("unsupported [Body Rewrite] jq filter: {err}"),
+                );
+                return;
+            }
+            *seq += 1;
+            out.rewrites.push(CompiledModuleRewrite {
+                id: format!("mod:{}:rw-{seq}", slug(&out.name)),
+                name: format!("{} body jq rewrite #{seq}", out.name),
+                tag: Some(out.name.clone()),
+                pattern: unquote(&tokens[1]),
+                action: action.to_owned(),
+                target: None,
+                header: None,
+                header_op: None,
+                value: None,
+                body_pattern: Some(expr),
+                replacement: None,
+            });
+        }
+        "http-request" | "http-response" => {
+            if tokens.len() < 4 {
+                out.warn(line_no, line, "malformed [Body Rewrite] directive");
+                return;
+            }
+            let action = if tokens[0].eq_ignore_ascii_case("http-request") {
+                "request-body"
+            } else {
+                "response-body"
+            };
+            *seq += 1;
+            out.rewrites.push(CompiledModuleRewrite {
+                id: format!("mod:{}:rw-{seq}", slug(&out.name)),
+                name: format!("{} body rewrite #{seq}", out.name),
+                tag: Some(out.name.clone()),
+                pattern: unquote(&tokens[1]),
+                action: action.to_owned(),
+                target: None,
+                header: None,
+                header_op: None,
+                value: None,
+                body_pattern: Some(tokens[2].clone()),
+                replacement: Some(tokens[3].clone()),
+            });
+        }
         other => {
             out.warn(
                 line_no,
                 line,
                 format!("unsupported [Body Rewrite] mode {other:?}"),
             );
-            return;
         }
-    };
-    *seq += 1;
-    out.rewrites.push(CompiledModuleRewrite {
-        id: format!("mod:{}:rw-{seq}", slug(&out.name)),
-        name: format!("{} body rewrite #{seq}", out.name),
-        tag: Some(out.name.clone()),
-        pattern: unquote(&tokens[1]),
-        action: action.to_owned(),
-        target: None,
-        header: None,
-        header_op: None,
-        value: None,
-        body_pattern: Some(tokens[2].clone()),
-        replacement: Some(tokens[3].clone()),
-    });
+    }
 }
 
 fn parse_map_local_line(out: &mut CompiledModule, line_no: usize, line: &str, seq: &mut usize) {
-    let tokens = split_whitespace_respecting_quotes(line);
-    if tokens.len() < 2 {
+    let Some((raw_pattern, rest)) = take_first_token(line) else {
+        out.warn(line_no, line, "malformed [Map Local] directive");
+        return;
+    };
+    let mut rest = rest.trim();
+    if rest.is_empty() {
         out.warn(line_no, line, "malformed [Map Local] directive");
         return;
     }
-    let pattern = unquote(&tokens[0]);
-    let mut data_type = "text".to_owned();
-    let mut data = None::<String>;
-    let mut status = 200u16;
-    let mut content_type = None::<String>;
-    let mut headers = BTreeMap::new();
+    // Strip optional Loon/Stash prefix verb (`mock-response-body` or bare `data`) before `key=val`.
+    if let Some((lead, after)) = take_first_token(rest)
+        && !lead.contains('=')
+        && (lead.eq_ignore_ascii_case("mock-response-body") || lead.eq_ignore_ascii_case("data"))
+    {
+        rest = after.trim();
+    }
 
-    for tok in &tokens[1..] {
-        if let Some((k, v)) = tok.split_once('=') {
-            let val = unquote(v.trim());
-            match k.trim().to_ascii_lowercase().as_str() {
-                "data-type" => data_type = val.to_ascii_lowercase(),
-                "data" => data = Some(val),
-                "status-code" | "status" => {
-                    if let Ok(code) = val.parse::<u16>() {
-                        status = code;
-                    }
+    let pattern = unquote(raw_pattern);
+    let attrs = parse_map_local_attrs(rest);
+
+    let data_type = attrs
+        .get("data-type")
+        .map_or_else(|| "text".to_owned(), |v| v.to_ascii_lowercase());
+    let data = attrs.get("data").cloned();
+    let status = attrs
+        .get("status-code")
+        .or_else(|| attrs.get("status"))
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(200);
+    let mut content_type = attrs.get("content-type").cloned();
+    let mut headers = BTreeMap::new();
+    if let Some(header_val) = attrs.get("header") {
+        for pair in header_val.split('|') {
+            if let Some((hk, hv)) = pair.split_once(':') {
+                let hname = hk.trim();
+                if hname.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(hv.trim().to_owned());
+                } else if !hname.is_empty() {
+                    headers.insert(hname.to_owned(), hv.trim().to_owned());
                 }
-                "content-type" => content_type = Some(val),
-                "header" => {
-                    for pair in val.split('|') {
-                        if let Some((hk, hv)) = pair.split_once(':') {
-                            let hname = hk.trim();
-                            if hname.eq_ignore_ascii_case("content-type") {
-                                content_type = Some(hv.trim().to_owned());
-                            } else if !hname.is_empty() {
-                                headers.insert(hname.to_owned(), hv.trim().to_owned());
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -1378,57 +1499,327 @@ fn parse_map_local_line(out: &mut CompiledModule, line_no: usize, line: &str, se
     });
 }
 
-fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str) {
-    let trimmed = line.trim();
-    let Some((kind, _)) = trimmed.split_once(',') else {
-        out.warn(line_no, trimmed, "malformed [Rule] entry");
-        return;
-    };
-    let upper = kind.trim().to_ascii_uppercase();
-    // Standard Clash/Mihomo routing rule types supported directly by `mahoro-rules`.
-    const SUPPORTED_RULE_KINDS: &[&str] = &[
-        "DOMAIN",
-        "DOMAIN-SUFFIX",
-        "DOMAIN-KEYWORD",
-        "DOMAIN-REGEX",
-        "GEOSITE",
-        "IP-CIDR",
-        "IP-CIDR6",
-        "SRC-IP-CIDR",
-        "GEOIP",
-        "DST-PORT",
-        "SRC-PORT",
-        "IN-PORT",
-        "PROCESS-NAME",
-        "PROCESS-PATH",
-        "NETWORK",
-        "AND",
-        "OR",
-        "NOT",
-        "MATCH",
-    ];
-    if SUPPORTED_RULE_KINDS.contains(&upper.as_str()) {
-        // Normalize Surge `REJECT-TINYGIF` / `REJECT-NO-DROP` target to standard `REJECT` for L4 rules.
-        let normalized = normalize_rule_action(trimmed);
-        out.rules.push(normalized);
+/// Standard Clash/Mihomo routing rule types supported directly by `mahoro-rules`.
+const SUPPORTED_RULE_KINDS: &[&str] = &[
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-WILDCARD",
+    "DOMAIN-REGEX",
+    "GEOSITE",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "SRC-IP-CIDR",
+    "IP-ASN",
+    "GEOIP",
+    "DST-PORT",
+    "SRC-PORT",
+    "IN-PORT",
+    "PROCESS-NAME",
+    "PROCESS-PATH",
+    "NETWORK",
+    "AND",
+    "OR",
+    "NOT",
+    "MATCH",
+];
+
+fn normalize_rule_payload(kind: &str, payload: &str) -> String {
+    let trimmed = payload.trim();
+    if matches!(kind, "DST-PORT" | "SRC-PORT" | "IN-PORT") {
+        trimmed.replace(['\u{2013}', '\u{2014}', '\u{ff0d}'], "-")
     } else {
-        out.warn(
-            line_no,
-            trimmed,
-            format!("unsupported routing rule type {upper:?}"),
-        );
+        trimmed.to_owned()
     }
 }
 
-fn normalize_rule_action(rule: &str) -> String {
-    let mut parts: Vec<String> = rule.split(',').map(|s| s.trim().to_owned()).collect();
-    if parts.len() >= 3 {
-        let action_upper = parts[2].to_ascii_uppercase();
-        if action_upper.starts_with("REJECT-") && action_upper != "REJECT-DROP" {
-            parts[2] = "REJECT".to_owned();
+fn is_surge_only_rule_flag(flag: &str) -> bool {
+    let lower = flag.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "pre-matching" | "extended-matching" | "force-remote-dns"
+    ) || lower.starts_with("update-interval=")
+        || lower.starts_with("notification-text=")
+        || lower.starts_with("notification-interval=")
+}
+
+fn normalize_l4_rule_target(target: &str) -> String {
+    let trimmed = target.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("REJECT-") && upper != "REJECT-DROP" {
+        "REJECT".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str, rewrite_seq: &mut usize) {
+    let trimmed = line.trim();
+    let fields = split_rule_top_level(trimmed);
+    if fields.len() < 2 {
+        out.warn(line_no, trimmed, "malformed [Rule] entry");
+        return;
+    }
+
+    let raw_kind = fields[0].trim().to_ascii_uppercase();
+
+    // Translate L7 `URL-REGEX,<pattern>,<reject-action>` rules into native HTTP rewrite rules.
+    if raw_kind == "URL-REGEX" {
+        if fields.len() < 3 {
+            out.warn(line_no, trimmed, "malformed URL-REGEX [Rule] entry");
+            return;
+        }
+        let pattern = unquote(&fields[1]);
+        let action = fields[2].trim().to_ascii_lowercase();
+        if !is_reject_action(&action) {
+            out.warn(
+                line_no,
+                trimmed,
+                format!(
+                    "unsupported non-reject URL-REGEX rule target {:?}",
+                    fields[2]
+                ),
+            );
+            return;
+        }
+        *rewrite_seq += 1;
+        out.rewrites.push(CompiledModuleRewrite {
+            id: format!("mod:{}:rw-{rewrite_seq}", slug(&out.name)),
+            name: format!("{} url-regex rule #{rewrite_seq}", out.name),
+            tag: Some(out.name.clone()),
+            pattern,
+            action,
+            target: None,
+            header: None,
+            header_op: None,
+            value: None,
+            body_pattern: None,
+            replacement: None,
+        });
+        return;
+    }
+
+    // Handle `MATCH,<target>` separately (no payload).
+    if raw_kind == "MATCH" {
+        let target = normalize_l4_rule_target(&fields[1]);
+        out.rules.push(format!("MATCH,{target}"));
+        return;
+    }
+
+    if fields.len() < 3 {
+        out.warn(line_no, trimmed, "malformed [Rule] entry");
+        return;
+    }
+
+    let payload = fields[1].trim();
+    let target = normalize_l4_rule_target(&fields[2]);
+    let flags: Vec<&str> = fields[3..]
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && !is_surge_only_rule_flag(f))
+        .collect();
+
+    // Translate Surge `PROTOCOL` rules (`UDP`/`TCP` -> `NETWORK`, `QUIC` -> `AND(UDP,443)`).
+    if raw_kind == "PROTOCOL" {
+        match payload.to_ascii_uppercase().as_str() {
+            "UDP" | "TCP" => {
+                out.rules
+                    .push(format!("NETWORK,{},{target}", payload.to_ascii_uppercase()));
+            }
+            "QUIC" => {
+                out.rules
+                    .push(format!("AND,((NETWORK,UDP),(DST-PORT,443)),{target}"));
+            }
+            other => {
+                out.warn(
+                    line_no,
+                    trimmed,
+                    format!("unsupported PROTOCOL rule value {other:?}"),
+                );
+            }
+        }
+        return;
+    }
+
+    // Translate Surge `DEST-PORT` alias to `DST-PORT`.
+    let kind = if raw_kind == "DEST-PORT" {
+        "DST-PORT"
+    } else {
+        raw_kind.as_str()
+    };
+
+    if !SUPPORTED_RULE_KINDS.contains(&kind) {
+        out.warn(
+            line_no,
+            trimmed,
+            format!("unsupported routing rule type {kind:?}"),
+        );
+        return;
+    }
+
+    // Recursively normalize compound logic rules (`AND`, `OR`, `NOT`), stripping Surge-only
+    // options and translating `DEST-PORT` / `PROTOCOL` predicates while warning cleanly on
+    // L7-only predicates (`URL-REGEX`, `USER-AGENT`) that L4 rule matching cannot evaluate.
+    if matches!(kind, "AND" | "OR" | "NOT") {
+        match normalize_logic_payload(kind, payload) {
+            Ok(normalized_payload) => {
+                out.rules
+                    .push(format!("{kind},{normalized_payload},{target}"));
+            }
+            Err(reason) => {
+                out.warn(line_no, trimmed, reason);
+            }
+        }
+        return;
+    }
+
+    let norm_payload = normalize_rule_payload(kind, payload);
+    let mut normalized = format!("{kind},{norm_payload},{target}");
+    for flag in flags {
+        normalized.push(',');
+        normalized.push_str(flag);
+    }
+    out.rules.push(normalized);
+}
+
+fn normalize_logic_payload(parent_kind: &str, payload: &str) -> Result<String, String> {
+    let trimmed = payload.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| format!("malformed {parent_kind} rule payload {trimmed:?}"))?
+        .trim();
+
+    // `NOT,(DOMAIN,example.com)` -> accept single-wrapped child and normalize to `((...))`.
+    let raw_clauses = if !inner.starts_with('(') {
+        vec![format!("({inner})")]
+    } else {
+        split_rule_top_level(inner)
+    };
+    if raw_clauses.is_empty() {
+        return Err(format!("empty {parent_kind} rule payload"));
+    }
+
+    let mut normalized_clauses: Vec<String> = Vec::with_capacity(raw_clauses.len());
+    for clause in raw_clauses {
+        let clause_trim = clause.trim();
+        let body = clause_trim
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or_else(|| format!("malformed {parent_kind} child clause {clause_trim:?}"))?
+            .trim();
+        let sub_fields = split_rule_top_level(body);
+        if sub_fields.len() < 2 {
+            return Err(format!(
+                "malformed {parent_kind} child clause {clause_trim:?}"
+            ));
+        }
+        let raw_sub_kind = sub_fields[0].trim().to_ascii_uppercase();
+        if raw_sub_kind == "PROTOCOL" {
+            match sub_fields[1].trim().to_ascii_uppercase().as_str() {
+                "UDP" | "TCP" => {
+                    normalized_clauses.push(format!(
+                        "(NETWORK,{})",
+                        sub_fields[1].trim().to_ascii_uppercase()
+                    ));
+                }
+                "QUIC" => {
+                    if parent_kind == "AND" {
+                        normalized_clauses.push("(NETWORK,UDP)".to_owned());
+                        normalized_clauses.push("(DST-PORT,443)".to_owned());
+                    } else {
+                        normalized_clauses.push("(AND,((NETWORK,UDP),(DST-PORT,443)))".to_owned());
+                    }
+                }
+                other => {
+                    return Err(format!("unsupported PROTOCOL predicate {other:?}"));
+                }
+            }
+            continue;
+        }
+        let sub_kind = if raw_sub_kind == "DEST-PORT" {
+            "DST-PORT"
+        } else {
+            raw_sub_kind.as_str()
+        };
+        if matches!(sub_kind, "AND" | "OR" | "NOT") {
+            let nested = normalize_logic_payload(sub_kind, &sub_fields[1])?;
+            normalized_clauses.push(format!("({sub_kind},{nested})"));
+            continue;
+        }
+        if !SUPPORTED_RULE_KINDS.contains(&sub_kind) || sub_kind == "MATCH" {
+            return Err(format!(
+                "unsupported {parent_kind} predicate type {sub_kind:?}"
+            ));
+        }
+        let norm_sub_payload = normalize_rule_payload(sub_kind, &sub_fields[1]);
+        let mut rebuilt = format!("({sub_kind},{norm_sub_payload}");
+        for flag in sub_fields[2..]
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty() && !is_surge_only_rule_flag(f))
+        {
+            rebuilt.push(',');
+            rebuilt.push_str(flag);
+        }
+        rebuilt.push(')');
+        normalized_clauses.push(rebuilt);
+    }
+
+    Ok(format!("({})", normalized_clauses.join(",")))
+}
+
+fn split_rule_top_level(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut paren_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+
+    for ch in input.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            cur.push(ch);
+            escape = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if paren_depth == 0 => {
+                out.push(cur.trim().to_owned());
+                cur.clear();
+            }
+            _ => cur.push(ch),
         }
     }
-    parts.join(",")
+    if !cur.trim().is_empty() || !out.is_empty() {
+        out.push(cur.trim().to_owned());
+    }
+    out
 }
 
 fn parse_host_line(out: &mut CompiledModule, line_no: usize, line: &str) {
@@ -1453,7 +1844,23 @@ fn parse_host_line(out: &mut CompiledModule, line_no: usize, line: &str) {
     out.hosts.insert(host.to_owned(), target.to_owned());
 }
 
+fn starts_with_loon_script_trigger(line: &str) -> bool {
+    let Some((first, _)) = take_first_token(line) else {
+        return false;
+    };
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "http-request" | "http-response" | "cron" | "network-changed"
+    )
+}
+
 fn parse_sg_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
+    // Support legacy Surge v3 / Loon-style `[Script]` directives without `name =` prefix
+    // (e.g. `http-response ^https://... requires-body=1,script-path=...`).
+    if starts_with_loon_script_trigger(line) {
+        parse_loon_script_line(out, line_no, line);
+        return;
+    }
     let Some((raw_name, rhs)) = line.split_once('=') else {
         out.warn(line_no, line, "malformed Surge [Script] directive");
         return;
@@ -1463,7 +1870,7 @@ fn parse_sg_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
         out.warn(line_no, line, "empty script name in [Script]");
         return;
     }
-    let attrs = parse_kv_csv(rhs);
+    let attrs = parse_script_attrs(rhs);
     let raw_type = attrs
         .get("type")
         .map(|s| s.to_ascii_lowercase())
@@ -1496,12 +1903,15 @@ fn parse_sg_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
         None
     };
 
-    out.scripts.push(CompiledModuleScript {
+    out.push_script(CompiledModuleScript {
         name: scoped_script_name(&out.name, name),
         script_type,
         enabled,
         url_match: attrs.get("pattern").cloned().unwrap_or_default(),
-        cron: attrs.get("cronexp").cloned(),
+        cron: attrs
+            .get("cronexp")
+            .or_else(|| attrs.get("cronexpr"))
+            .cloned(),
         event,
         script_path: Some(script_path),
         code: None,
@@ -1511,7 +1921,9 @@ fn parse_sg_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
             .get("requires-body")
             .or_else(|| attrs.get("require-body"))
             .is_some_and(|v| parse_bool(v)),
-        max_size: attrs.get("max-size").and_then(|s| s.parse::<usize>().ok()),
+        max_size: attrs
+            .get("max-size")
+            .and_then(|s| parse_positive_max_size(s)),
         binary_body_mode: attrs
             .get("binary-body-mode")
             .or_else(|| attrs.get("binary-mode"))
@@ -1521,61 +1933,63 @@ fn parse_sg_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
 }
 
 fn parse_loon_script_line(out: &mut CompiledModule, line_no: usize, line: &str) {
-    // Loon [Script] format:
+    // Loon / legacy Surge v3 [Script] format:
     //   http-request ^https://... script-path=https://..., requires-body=true, tag=Name
-    //   http-response ^https://... script-path=https://..., tag=Name
+    //   http-response ^https://... requires-body=1, script-path=https://...
     //   cron "0 8 * * *" script-path=https://..., tag=Name
     //   network-changed script-path=https://..., tag=Name
-    let Some(sp_idx) = line.find("script-path=") else {
-        // Fallback: Surge-style `name = type=...` occasionally appears in Loon plugins.
-        if line.contains('=') && line.contains("type=") {
-            parse_sg_script_line(out, line_no, line);
-            return;
-        }
-        out.warn(
-            line_no,
-            line,
-            "Loon [Script] directive missing `script-path=`",
-        );
-        return;
-    };
-    let head = line[..sp_idx].trim();
-    let tail = line[sp_idx..].trim();
-    let head_tokens = split_whitespace_respecting_quotes(head);
-    if head_tokens.is_empty() {
+    let Some((raw_trigger, after_trigger)) = take_first_token(line) else {
         out.warn(line_no, line, "Loon [Script] missing script type");
         return;
-    }
-    let attrs = parse_kv_csv(tail);
-    let Some(script_path) = attrs.get("script-path").cloned() else {
-        out.warn(line_no, line, "Loon [Script] missing `script-path`");
-        return;
     };
-
-    let head_kind = head_tokens[0].to_ascii_lowercase();
-    let (script_type, url_match, cron, event) = match head_kind.as_str() {
+    let head_kind = raw_trigger.to_ascii_lowercase();
+    let (script_type, url_match, cron, event, tail) = match head_kind.as_str() {
         "http-request" | "http-response" => {
-            let pat = head_tokens.get(1).map(|s| unquote(s)).unwrap_or_default();
-            (head_kind, pat, None, None)
+            let Some((raw_pat, rest)) = take_first_token(after_trigger) else {
+                out.warn(line_no, line, "Loon [Script] missing URL pattern");
+                return;
+            };
+            (head_kind, unquote(raw_pat), None, None, rest.trim())
         }
         "cron" => {
-            let expr = head_tokens.get(1).map(|s| unquote(s)).unwrap_or_default();
-            ("cron".to_owned(), String::new(), Some(expr), None)
+            let Some((raw_cron, rest)) = take_first_token(after_trigger) else {
+                out.warn(line_no, line, "Loon [Script] missing cron expression");
+                return;
+            };
+            (
+                "cron".to_owned(),
+                String::new(),
+                Some(unquote(raw_cron)),
+                None,
+                rest.trim(),
+            )
         }
         "network-changed" => (
             "event".to_owned(),
             String::new(),
             None,
             Some("network-changed".to_owned()),
+            after_trigger.trim(),
         ),
-        other => {
+        _ => {
+            // Fallback: Surge-style `name = type=...` occasionally appears in Loon plugins.
+            if line.contains('=') && line.contains("type=") {
+                parse_sg_script_line(out, line_no, line);
+                return;
+            }
             out.warn(
                 line_no,
                 line,
-                format!("unsupported Loon script trigger {other:?}"),
+                format!("unsupported Loon script trigger {head_kind:?}"),
             );
             return;
         }
+    };
+
+    let attrs = parse_script_attrs(tail);
+    let Some(script_path) = attrs.get("script-path").cloned() else {
+        out.warn(line_no, line, "Loon [Script] missing `script-path`");
+        return;
     };
 
     let raw_name = attrs
@@ -1595,7 +2009,7 @@ fn parse_loon_script_line(out: &mut CompiledModule, line_no: usize, line: &str) 
         .or_else(|| attrs.get("enabled"))
         .is_none_or(|v| parse_bool(v));
 
-    out.scripts.push(CompiledModuleScript {
+    out.push_script(CompiledModuleScript {
         name: scoped_script_name(&out.name, &raw_name),
         script_type,
         enabled,
@@ -1610,7 +2024,9 @@ fn parse_loon_script_line(out: &mut CompiledModule, line_no: usize, line: &str) 
             .get("requires-body")
             .or_else(|| attrs.get("require-body"))
             .is_some_and(|v| parse_bool(v)),
-        max_size: attrs.get("max-size").and_then(|s| s.parse::<usize>().ok()),
+        max_size: attrs
+            .get("max-size")
+            .and_then(|s| parse_positive_max_size(s)),
         binary_body_mode: attrs
             .get("binary-body-mode")
             .or_else(|| attrs.get("binary-mode"))
@@ -1622,6 +2038,234 @@ fn parse_loon_script_line(out: &mut CompiledModule, line_no: usize, line: &str) 
 // ---------------------------------------------------------------------------
 // Parsing helpers
 // ---------------------------------------------------------------------------
+
+const KNOWN_SCRIPT_ATTR_KEYS: &[&str] = &[
+    "type",
+    "pattern",
+    "script-path",
+    "requires-body",
+    "require-body",
+    "max-size",
+    "timeout",
+    "binary-body-mode",
+    "binary-mode",
+    "argument",
+    "cronexp",
+    "cronexpr",
+    "wake-system",
+    "debug",
+    "enabled",
+    "enable",
+    "event-name",
+    "ability",
+    "script-update-interval",
+    "tag",
+    "img-url",
+    "engine",
+    "size",
+    "body-required",
+    "control-api",
+];
+
+const KNOWN_MAP_LOCAL_ATTR_KEYS: &[&str] = &[
+    "data-type",
+    "data",
+    "status-code",
+    "status",
+    "content-type",
+    "header",
+    "should-reject",
+    "mock-response-body",
+];
+
+/// Checks whether `rest` starts (after optional whitespace) with `<key>\s*=` for a key in `known`.
+fn starts_with_known_attr(rest: &str, known: &[&str]) -> bool {
+    let trimmed = rest.trim_start();
+    let Some((raw_key, _)) = trimmed.split_once('=') else {
+        return false;
+    };
+    let key = raw_key.trim();
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    known.iter().any(|k| k.eq_ignore_ascii_case(key))
+}
+
+/// Parses comma-separated `[Script]` attributes (`key=value, ...`), respecting outer quotes
+/// AND boundary lookahead on known attribute keys so JSON values with unescaped inner quotes
+/// (e.g. `argument="{"a":1,"b":2}"`) or unquoted values containing `"` or `{1,3}` stay intact.
+fn parse_script_attrs(raw: &str) -> BTreeMap<String, String> {
+    parse_boundary_attrs(raw, KNOWN_SCRIPT_ATTR_KEYS, ',')
+}
+
+/// Parses whitespace-separated `[Map Local]` attributes (`key=value ...`), preserving unescaped
+/// JSON quotes and spaces inside `data="{...}"` and `header="..."`.
+fn parse_map_local_attrs(raw: &str) -> BTreeMap<String, String> {
+    parse_boundary_attrs(raw, KNOWN_MAP_LOCAL_ATTR_KEYS, ' ')
+}
+
+fn parse_boundary_attrs(raw: &str, known_keys: &[&str], sep: char) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len()
+            && (bytes[i].is_ascii_whitespace() || (sep == ',' && bytes[i] == b','))
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !(sep == ',' && bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            break;
+        }
+        let key = raw[key_start..i].trim().to_ascii_lowercase();
+        i += 1; // consume '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_start = i;
+        let val_end = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let q = bytes[i];
+            let mut j = i + 1;
+            let mut closing = None;
+            let mut escaped = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if escaped {
+                    escaped = false;
+                    j += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    j += 1;
+                    continue;
+                }
+                if b == q {
+                    let after = &raw[j + 1..];
+                    let after_trim = after.trim_start();
+                    let at_boundary = if after_trim.is_empty() {
+                        true
+                    } else if sep == ',' {
+                        after_trim
+                            .strip_prefix(',')
+                            .is_some_and(|tail| starts_with_known_attr(tail, known_keys))
+                    } else {
+                        after.starts_with(char::is_whitespace)
+                            && starts_with_known_attr(after, known_keys)
+                    };
+                    if at_boundary {
+                        closing = Some(j + 1);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end_pos) = closing {
+                i = end_pos;
+                end_pos
+            } else {
+                // Fallback when closing quote is missing: scan to next known attribute boundary.
+                let end_pos = scan_unquoted_attr_end(raw, val_start, known_keys, sep);
+                i = end_pos;
+                end_pos
+            }
+        } else {
+            let end_pos = scan_unquoted_attr_end(raw, val_start, known_keys, sep);
+            i = end_pos;
+            end_pos
+        };
+
+        if !key.is_empty() {
+            let val = unquote(raw[val_start..val_end].trim());
+            out.insert(key, val);
+        }
+
+        // Advance past separator if sitting on one.
+        if sep == ',' {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            }
+        }
+    }
+
+    out
+}
+
+fn scan_unquoted_attr_end(raw: &str, start: usize, known_keys: &[&str], sep: char) -> usize {
+    let bytes = raw.as_bytes();
+    let mut j = start;
+    while j < bytes.len() {
+        if sep == ',' {
+            if bytes[j] == b',' && starts_with_known_attr(&raw[j + 1..], known_keys) {
+                return j;
+            }
+        } else if bytes[j].is_ascii_whitespace()
+            && starts_with_known_attr(&raw[j + 1..], known_keys)
+        {
+            return j;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+/// Splits off the first whitespace-delimited token (respecting outer quotes) and the remaining slice.
+fn take_first_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escape = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            c if c.is_whitespace() => {
+                return Some((&trimmed[..idx], &trimmed[idx..]));
+            }
+            _ => {}
+        }
+    }
+    Some((trimmed, ""))
+}
+
+fn parse_positive_max_size(raw: &str) -> Option<usize> {
+    let parsed = raw.trim().parse::<i64>().ok()?;
+    if parsed <= 0 {
+        None
+    } else {
+        usize::try_from(parsed).ok()
+    }
+}
 
 fn parse_default_arguments(raw: &str, out: &mut BTreeMap<String, String>) {
     for item in split_csv_respecting_quotes(raw) {
@@ -1656,20 +2300,6 @@ fn interpolate_args(line: &str, args: &BTreeMap<String, String>, triple_only: bo
             let single = format!("{{{k}}}");
             if out.contains(&single) {
                 out = out.replace(&single, v);
-            }
-        }
-    }
-    out
-}
-
-fn parse_kv_csv(raw: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for part in split_csv_respecting_quotes(raw) {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = unquote(v.trim());
-            if !key.is_empty() {
-                out.insert(key, val);
             }
         }
     }
@@ -1776,11 +2406,10 @@ fn split_whitespace_respecting_quotes(input: &str) -> Vec<String> {
 
 fn unquote(raw: &str) -> String {
     let s = raw.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        let inner = &s[1..s.len() - 1];
-        inner.replace("\\\"", "\"").replace("\\'", "'")
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].replace("\\\"", "\"")
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("\\'", "'")
     } else {
         s.to_owned()
     }
@@ -1793,6 +2422,15 @@ fn parse_bool(raw: &str) -> bool {
     )
 }
 
+fn fnv1a_48_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0xffff_ffff_ffff)
+}
+
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
@@ -1802,7 +2440,17 @@ fn slug(name: &str) -> String {
             out.push('-');
         }
     }
-    out.trim_matches('-').to_owned()
+    let stem = out.trim_matches('-');
+    if name.is_ascii() && !stem.is_empty() {
+        stem.to_owned()
+    } else {
+        let suffix = fnv1a_48_hex(name);
+        if stem.is_empty() {
+            format!("m-{suffix}")
+        } else {
+            format!("{stem}-{suffix}")
+        }
+    }
 }
 
 fn scoped_script_name(module_name: &str, script_name: &str) -> String {
