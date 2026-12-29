@@ -320,6 +320,49 @@ rules: ['MATCH,custom']
 }
 
 #[tokio::test]
+async fn startup_groups_share_a_budget_without_blocking_manual_checks() {
+    timeout(LIMIT, async {
+        let (listener, url) = listener().await;
+        let mut yaml = String::from("unified-delay: false\nproxy-groups:\n");
+        for i in 0..25 {
+            yaml.push_str(&format!(
+                "  - {{name: g{i}, type: url-test, proxies: [DIRECT], interval: 3600, url: '{url}'}}\n"
+            ));
+        }
+        let config = parse_and_validate(yaml.as_bytes()).unwrap();
+        let tunnel = Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap();
+        let mut events: Vec<_> = (0..25)
+            .map(|i| tunnel.proxy_providers()[&format!("g{i}")].subscribe_health_checks())
+            .collect();
+        tunnel.initialize_providers().await;
+
+        // 占满首轮额度，随后只回应手动请求。若定时检查抢先连入或手动检查也在排队，这次测速无法完成。
+        let mut held = Vec::new();
+        for _ in 0..12 {
+            held.push(request(&listener).await);
+        }
+        let context = tunnel.dial_context();
+        tokio::join!(
+            tunnel.proxy_providers()["g0"].health_check(&context),
+            respond(&listener, OK)
+        );
+        assert!(events.iter().all(|rx| rx.is_empty()));
+        for mut stream in held {
+            stream.write_all(OK).await.unwrap();
+        }
+        for _ in 12..25 {
+            respond(&listener, OK).await;
+        }
+        for rx in &mut events {
+            assert!(rx.recv().await.unwrap().alive);
+        }
+        tunnel.shutdown_providers().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn initial_health_check_waits_for_local_rule_providers() {
     timeout(LIMIT, async {
         let dir = std::env::temp_dir().join(format!(

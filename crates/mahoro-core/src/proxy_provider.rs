@@ -677,16 +677,25 @@ impl ProxyProvider {
         let single = &self.embedded_health.manual;
         #[cfg(not(feature = "embed"))]
         let single = &self.health_check;
-        single.run(|| self.probe_health(context, false)).await;
+        single.run(|| self.probe_health(context, false, None)).await;
     }
 
-    pub(crate) async fn automatic_health_check(&self, context: &DialContext) {
+    pub(crate) async fn automatic_health_check(
+        &self,
+        context: &DialContext,
+        budget: Option<&tokio::sync::Semaphore>,
+    ) {
         self.health_check
-            .run(|| self.probe_health(context, true))
+            .run(|| self.probe_health(context, true, budget))
             .await;
     }
 
-    async fn probe_health(&self, context: &DialContext, _automatic: bool) {
+    async fn probe_health(
+        &self,
+        context: &DialContext,
+        _automatic: bool,
+        budget: Option<&tokio::sync::Semaphore>,
+    ) {
         let members = self.proxies();
         if members.is_empty() {
             // 未加载完成的空快照不占用下一次检查的缓存窗口。
@@ -722,6 +731,11 @@ impl ProxyProvider {
                 }
                 let timeout = self.health.timeout;
                 pending.push(async move {
+                    // 先排定时任务的队。等待期间不占本组名额，不计入探测超时或延迟。
+                    let _scheduled = match budget {
+                        Some(slots) => Some(slots.acquire().await.expect("health semaphore")),
+                        None => None,
+                    };
                     // 手动和自动检查不共享结果，但共用同一提供方的并发额度。
                     #[cfg(feature = "embed")]
                     let _slot = self

@@ -114,6 +114,8 @@ pub struct Tunnel {
     rule_provider_updates: watch::Sender<()>,
     provider_tasks: Arc<ProviderRuntime>,
     #[cfg(feature = "embed")]
+    scheduled_probes: tokio::sync::Semaphore,
+    #[cfg(feature = "embed")]
     previous_providers: Weak<ProviderRuntime>,
     #[cfg(feature = "embed")]
     rule_load_order: Vec<usize>,
@@ -189,6 +191,9 @@ impl Tunnel {
             rule_provider_updates: watch::Sender::new(()),
             sub_rules: SubRulesMap::default(),
             provider_tasks: Arc::default(),
+            // 每组各有并发上限。嵌入端再按隧道限制定时探测，避免首轮同时拨出数百条连接，挤占控制器。
+            #[cfg(feature = "embed")]
+            scheduled_probes: tokio::sync::Semaphore::new(12),
             #[cfg(feature = "embed")]
             previous_providers: Weak::new(),
             #[cfg(feature = "embed")]

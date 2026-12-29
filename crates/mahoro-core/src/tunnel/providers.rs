@@ -292,8 +292,12 @@ impl Tunnel {
                         let Ok(_permit) = tunnel.background_permit().await else {
                             break;
                         };
+                        #[cfg(feature = "embed")]
+                        let budget = Some(&tunnel.scheduled_probes);
+                        #[cfg(not(feature = "embed"))]
+                        let budget = None;
                         provider
-                            .automatic_health_check(&tunnel.dial_context())
+                            .automatic_health_check(&tunnel.dial_context(), budget)
                             .await;
                     }
                 }
