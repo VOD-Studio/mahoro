@@ -101,6 +101,35 @@ fn isolated_disk_cache_never_creates_the_selected_table() {
 }
 
 #[test]
+fn reopening_an_existing_schema_adds_only_missing_tables_and_rejects_wrong_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DEFAULT_CACHE_FILENAME);
+    {
+        let cache = CacheStore::open_without_selections(&path).unwrap();
+        cache.set_storage("previous", b"keep").unwrap();
+    }
+    {
+        let cache = CacheStore::open(&path).unwrap();
+        assert_eq!(cache.get_storage("previous").unwrap().unwrap(), b"keep");
+        cache.set_selected("pick", "saved").unwrap();
+    }
+    {
+        let db = Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .delete_table(TableDefinition::<&str, &str>::new("selected"))
+            .unwrap();
+        write
+            .open_table(TableDefinition::<&str, u64>::new("selected"))
+            .unwrap();
+        write.commit().unwrap();
+    }
+    assert!(CacheStore::open(&path).is_err());
+    let cache = CacheStore::open_without_selections(&path).unwrap();
+    assert_eq!(cache.get_storage("previous").unwrap().unwrap(), b"keep");
+}
+
+#[test]
 fn isolated_disk_cache_does_not_replace_an_unreadable_database() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DEFAULT_CACHE_FILENAME);

@@ -301,47 +301,44 @@ impl CacheStore {
         path: Option<PathBuf>,
         store_selected: Option<AtomicBool>,
     ) -> Result<Self, CacheError> {
-        // 只预建允许访问的表，保证后续只读事务可以直接打开。
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| CacheError::Db(e.to_string()))?;
-        {
-            if store_selected.is_some() {
-                let _ = write_txn
-                    .open_table(TABLE_SELECTED)
-                    .map_err(|e| CacheError::Db(e.to_string()))?;
-            }
-            let _ = write_txn
-                .open_table(TABLE_FAKEIP_HOST)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_FAKEIP_IP)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_FAKEIP6_HOST)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_FAKEIP6_IP)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_FAKEIP_CURSOR)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_STORAGE)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_ETAG)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_SUBSCRIPTION_INFO)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
-            let _ = write_txn
-                .open_table(TABLE_SCRIPT_STORE)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
+        // 已初始化的库只核对表类型，不提交空写事务或丢掉上次提交的快速恢复信息。
+        let read = db.begin_read().map_err(|e| CacheError::Db(e.to_string()))?;
+        let mut write = None;
+        macro_rules! ensure {
+            ($table:expr) => {
+                match read.open_table($table) {
+                    Ok(_) => {}
+                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                        let txn = match &write {
+                            Some(txn) => txn,
+                            None => write.insert(
+                                db.begin_write()
+                                    .map_err(|e| CacheError::Db(e.to_string()))?,
+                            ),
+                        };
+                        txn.open_table($table)
+                            .map_err(|e| CacheError::Db(e.to_string()))?;
+                    }
+                    Err(e) => return Err(CacheError::Db(e.to_string())),
+                }
+            };
         }
-        write_txn
-            .commit()
-            .map_err(|e| CacheError::Db(e.to_string()))?;
+        if store_selected.is_some() {
+            ensure!(TABLE_SELECTED);
+        }
+        ensure!(TABLE_FAKEIP_HOST);
+        ensure!(TABLE_FAKEIP_IP);
+        ensure!(TABLE_FAKEIP6_HOST);
+        ensure!(TABLE_FAKEIP6_IP);
+        ensure!(TABLE_FAKEIP_CURSOR);
+        ensure!(TABLE_STORAGE);
+        ensure!(TABLE_ETAG);
+        ensure!(TABLE_SUBSCRIPTION_INFO);
+        ensure!(TABLE_SCRIPT_STORE);
+        drop(read);
+        if let Some(write) = write {
+            write.commit().map_err(|e| CacheError::Db(e.to_string()))?;
+        }
 
         Ok(Self {
             db: CacheDatabase {
