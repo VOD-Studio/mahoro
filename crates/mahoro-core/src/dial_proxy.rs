@@ -293,7 +293,7 @@ impl ProxyDialer for RuntimeProxyDialer {
             };
             let mut checks = futures_util::stream::FuturesUnordered::new();
             for provider in providers.iter().filter_map(|name| registry.get(name)) {
-                checks.push(provider.automatic_health_check(context));
+                checks.push(provider.automatic_health_check(context, None));
             }
             while futures_util::StreamExt::next(&mut checks).await.is_some() {}
         })
