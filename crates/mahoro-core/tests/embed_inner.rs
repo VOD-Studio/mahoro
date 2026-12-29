@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use mahoro_common::metadata::{InboundType, Network};
 use mahoro_core::config::parse_and_validate;
-use mahoro_core::inner::{dial_inner_tcp, dial_inner_udp};
+use mahoro_core::inner::{dial_inner_tcp, dial_inner_udp, prepare_inner_tcp};
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +20,47 @@ fn tunnel(yaml: &str) -> Arc<Tunnel> {
     let config =
         parse_and_validate(format!("find-process-mode: 'off'\n{yaml}").as_bytes()).unwrap();
     Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap()
+}
+
+#[tokio::test]
+async fn prepared_inner_route_checks_the_instance_without_dialing_or_matching_twice() {
+    let tunnel = tunnel(
+        "proxies: [{name: one, type: direct}, {name: two, type: direct}]\n\
+         proxy-groups: [{name: rotate, type: load-balance, strategy: round-robin, proxies: [one,two]}]\n\
+         rules: ['DOMAIN,rotate.test,rotate', 'DOMAIN,other.test,two', 'MATCH,one']",
+    );
+    let cancel = CancellationToken::new();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let selected = prepare_inner_tcp(&tunnel, "127.0.0.1", port, &cancel)
+        .await
+        .unwrap();
+    let other = prepare_inner_tcp(&tunnel, "other.test", port, &cancel)
+        .await
+        .unwrap();
+    let dynamic = prepare_inner_tcp(&tunnel, "rotate.test", port, &cancel)
+        .await
+        .unwrap();
+    assert!(selected.node().unwrap().direct);
+    assert!(selected.node() != other.node());
+    assert!(dynamic.node().is_none());
+    assert_eq!(
+        selected.destination(),
+        ("", Some("127.0.0.1".parse().unwrap()))
+    );
+    assert!(tunnel.stats().is_empty());
+    let node = selected.node();
+    let mut stream = selected.dial(node, &cancel).await.unwrap();
+    stream.write_all(b"x").await.unwrap();
+    let (mut peer, _) = server.accept().await.unwrap();
+    assert_eq!(peer.read_u8().await.unwrap(), b'x');
+    assert_eq!(tunnel.rules_info()[2].hit_count, 1);
+    assert_eq!(tunnel.stats().len(), 1);
+    cancel.cancel();
+    assert_eq!(
+        other.dial(None, &cancel).await.err().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
 }
 
 #[tokio::test]

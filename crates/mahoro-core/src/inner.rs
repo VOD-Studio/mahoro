@@ -14,7 +14,7 @@ use mahoro_dns::resolver::DnsResolver;
 #[cfg(feature = "embed")]
 use mahoro_dns::resolver::isolated_request;
 #[cfg(feature = "embed")]
-use mahoro_outbound::adapter::{BoxedStream, DatagramSocket};
+use mahoro_outbound::adapter::{BoxedStream, DatagramSocket, ProxyType};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
@@ -115,19 +115,145 @@ pub(crate) async fn dial_tcp(
     proxy: &str,
 ) -> io::Result<BoxedStream> {
     isolated_request(async {
-        let (mut target, matched) =
-            route(tunnel, metadata(Network::Tcp, host, port, proxy)).await?;
-        let context = tunnel.dial_context();
-        let hosts = tunnel.hosts_dial_target(&mut target);
-        let dial = retry(|| {
-            matched
-                .adapter
-                .dial_tracked(hosts.as_ref().unwrap_or(&target), &context)
-        })
-        .await?;
-        Ok(tunnel.stats().track_stream(dial, target, Some(matched)))
+        prepare_tcp(tunnel, host, port, proxy)
+            .await?
+            .open(None)
+            .await
     })
     .await
+}
+
+/// 仅用于同一隧道内比较出口实例，不含节点名称或配置。
+#[cfg(feature = "embed")]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct InnerNode {
+    id: u128,
+    pub direct: bool,
+}
+
+/// 已执行一次规则匹配，尚未拨号或登记连接。不能用于另一个目的地址。
+#[cfg(feature = "embed")]
+pub struct InnerTcpRoute<'a> {
+    tunnel: &'a Tunnel,
+    target: Metadata,
+    hosts: Option<Box<Metadata>>,
+    matched: crate::tunnel::MatchOutcome,
+}
+
+#[cfg(feature = "embed")]
+async fn prepare_tcp<'a>(
+    tunnel: &'a Tunnel,
+    host: &str,
+    port: u16,
+    proxy: &str,
+) -> io::Result<InnerTcpRoute<'a>> {
+    let (mut target, matched) = route(tunnel, metadata(Network::Tcp, host, port, proxy)).await?;
+    let hosts = tunnel.hosts_dial_target(&mut target).map(Box::new);
+    Ok(InnerTcpRoute {
+        tunnel,
+        target,
+        hosts,
+        matched,
+    })
+}
+
+#[cfg(feature = "embed")]
+pub async fn prepare_inner_tcp<'a>(
+    tunnel: &'a Tunnel,
+    host: &str,
+    port: u16,
+    cancel: &CancellationToken,
+) -> io::Result<InnerTcpRoute<'a>> {
+    cancellable(
+        cancel,
+        isolated_request(prepare_tcp(tunnel, host, port, "")),
+    )
+    .await
+}
+
+#[cfg(feature = "embed")]
+impl InnerTcpRoute<'_> {
+    fn dial_target(&self) -> &Metadata {
+        self.hosts.as_deref().unwrap_or(&self.target)
+    }
+
+    fn leaf(&self) -> Option<Arc<dyn mahoro_outbound::adapter::ProxyAdapter>> {
+        let mut adapter = self.matched.adapter.clone();
+        // 只为复用做有限展开，过深或循环的组仍由原拨号路径处理。
+        for _ in 0..32 {
+            match adapter.proxy_type() {
+                ProxyType::Selector | ProxyType::UrlTest | ProxyType::Fallback => {
+                    adapter = adapter.unwrap_member(self.dial_target())?;
+                }
+                ProxyType::Smart
+                | ProxyType::LoadBalance
+                | ProxyType::Relay
+                | ProxyType::Reject
+                | ProxyType::RejectDrop
+                | ProxyType::Compatible
+                | ProxyType::Pass
+                | ProxyType::PassRule
+                | ProxyType::Rematch
+                | ProxyType::Dns => return None,
+                _ => {
+                    return (!adapter.id().is_nil() && adapter.dialer_proxy().is_none())
+                        .then_some(adapter);
+                }
+            }
+        }
+        None
+    }
+
+    /// 动态分流或链式出站没有可在拨号前确认的唯一出口。
+    #[must_use]
+    pub fn node(&self) -> Option<InnerNode> {
+        self.leaf().map(|adapter| InnerNode {
+            id: adapter.id().as_u128(),
+            direct: adapter.proxy_type() == ProxyType::Direct,
+        })
+    }
+
+    /// 返回实际拨号目标，调用方据此排除已被映射回域名的 IP 探测。
+    #[must_use]
+    pub fn destination(&self) -> (&str, Option<IpAddr>) {
+        let target = self.dial_target();
+        (&target.host, target.dst_ip)
+    }
+
+    async fn open(self, expected: Option<InnerNode>) -> io::Result<BoxedStream> {
+        let context = self.tunnel.dial_context();
+        let dial = retry(|| {
+            self.matched
+                .adapter
+                .dial_tracked(self.dial_target(), &context)
+        })
+        .await?;
+        // 自动组可在拨号期间切换。只核对实际拨通的叶子，不绕过组的选择、失败记录或重试。
+        if let Some(node) = expected
+            && self.leaf().is_none_or(|leaf| {
+                leaf.id().as_u128() != node.id
+                    || dial.chain.first().is_none_or(|name| name != leaf.name())
+                    || dial
+                        .provider_chain
+                        .first()
+                        .is_some_and(|name| name != leaf.provider_name())
+            })
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(self
+            .tunnel
+            .stats()
+            .track_stream(dial, self.target, Some(self.matched)))
+    }
+
+    pub async fn dial(
+        self,
+        expected: Option<InnerNode>,
+        cancel: &CancellationToken,
+    ) -> io::Result<BoxedStream> {
+        cancellable(cancel, isolated_request(self.open(expected))).await
+    }
 }
 
 /// 取消覆盖规则解析和 UDP 建链。返回的地址已经过当前出站适配器解析，用于首次 send_to。
