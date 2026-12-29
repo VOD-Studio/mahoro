@@ -174,6 +174,56 @@ fn test_ctx() -> DialContext {
 }
 
 #[tokio::test]
+async fn vless_raw_tcp_close_survives_outbound_wrappers() {
+    use mahoro_tls::record_tls::ProxyClose;
+    use mahoro_transport::vless::read_request_header;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let adapter = super::VlessAdapter::new(
+        "test".to_owned(),
+        addr.ip().to_string(),
+        addr.port(),
+        "b831381d-6324-4d53-ad4f-8cda48b30811",
+        None,
+        None,
+        None,
+        super::StreamNetwork::Tcp,
+        false,
+    )
+    .unwrap();
+    let meta = Metadata {
+        network: Network::Tcp,
+        dst_ip: Some(addr.ip()),
+        dst_port: 443,
+        ..Default::default()
+    };
+    let ctx = test_ctx();
+    for response in [&[][..], &[0], &[0, 1], &[0, 0]] {
+        let mut client = adapter.dial_tcp(&meta, &ctx).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        client.flush().await.unwrap();
+        read_request_header(&mut server).await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'x');
+        server.write_all(response).await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut buf = [0];
+        let result = client.read(&mut buf).await;
+        if response == [0, 0] {
+            assert_eq!(result.unwrap(), 0);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                ProxyClose::from_error(&err),
+                response.is_empty().then_some(ProxyClose::Eof)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn direct_reject_socks5_and_url_test_work_end_to_end() {
     let ctx = test_ctx();
 

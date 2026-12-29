@@ -531,13 +531,15 @@ impl ProxyAdapter for VlessAdapter {
             }
             let stream = self.connect_stream(ctx).await?;
             let peer = stream.as_ref().remote_ip();
+            let raw_tcp = stream.as_ref().as_tcp_stream().is_some();
             let vless = VlessStream::new(
                 stream,
                 self.uuid,
                 VLESS_CMD_TCP,
                 Some(&target),
                 self.addons.as_ref(),
-            )?;
+            )?
+            .with_raw_tcp(raw_tcp);
             Ok(with_pending_handshake(Box::new(vless), peer))
         })
     }
