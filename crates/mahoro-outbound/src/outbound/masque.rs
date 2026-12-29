@@ -33,7 +33,7 @@ use super::ip_stack_config::{local_addresses, tcp_congestion};
 use super::resolve_target_addrs;
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
     with_remote_ip,
 };
 
@@ -442,9 +442,9 @@ async fn resolve_datagram(
         if !target.host.is_empty() {
             target.dst_ip = None;
         }
-        return resolve_direct_udp_target(remote, &target, preference).await;
+        return resolve_udp_target(remote, &target, preference).await;
     }
-    resolve_direct_udp_target(resolver, metadata, preference).await
+    resolve_udp_target(resolver, metadata, preference).await
 }
 
 struct StackStream {

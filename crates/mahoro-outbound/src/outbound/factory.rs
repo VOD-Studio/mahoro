@@ -39,21 +39,26 @@ use crate::adapter::{
     ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram,
 };
 
+#[derive(Default, PartialEq, Eq)]
+struct ProxyDialOptions {
+    multipath: bool,
+    fast_open: bool,
+    ip_preference: DirectIpPreference,
+}
+
 struct ConfiguredProxy {
     adapter: Arc<dyn ProxyAdapter>,
     upstream: Option<Arc<crate::adapter::DialHop>>,
-    multipath: bool,
-    fast_open: bool,
+    options: ProxyDialOptions,
 }
 
 impl ConfiguredProxy {
     fn wrap(
         adapter: Arc<dyn ProxyAdapter>,
         upstream: Option<String>,
-        multipath: bool,
-        fast_open: bool,
+        options: ProxyDialOptions,
     ) -> Arc<dyn ProxyAdapter> {
-        if multipath || fast_open || upstream.is_some() {
+        if options != ProxyDialOptions::default() || upstream.is_some() {
             Arc::new(Self {
                 upstream: upstream.map(|name| {
                     Arc::new(crate::adapter::DialHop {
@@ -62,8 +67,7 @@ impl ConfiguredProxy {
                     })
                 }),
                 adapter,
-                multipath,
-                fast_open,
+                options,
             })
         } else {
             adapter
@@ -71,19 +75,19 @@ impl ConfiguredProxy {
     }
 
     fn dial_context(&self, context: &DialContext) -> DialContext {
-        if let Some(upstream) = &self.upstream {
-            return context.via_proxy(upstream);
-        }
-        // This adapter opens the transport itself. Named upstreams use their
-        // own socket options when they dial the transport.
-        let mut context = context.clone();
-        if self.multipath || self.fast_open {
+        let mut context = match &self.upstream {
+            Some(upstream) => context.via_proxy(upstream),
+            None => context.clone(),
+        };
+        context.ip_preference = self.options.ip_preference;
+        // Only the proxy opening the physical socket supplies its socket options.
+        if self.upstream.is_none() && (self.options.multipath || self.options.fast_open) {
             context.dialer = Arc::new(
                 context
                     .dialer
                     .as_ref()
                     .clone()
-                    .with_tcp_options(self.multipath, self.fast_open),
+                    .with_tcp_options(self.options.multipath, self.options.fast_open),
             );
         }
         context
@@ -172,8 +176,8 @@ impl ProxyAdapter for ConfiguredProxy {
 
     fn info(&self) -> crate::adapter::ProxyInfo {
         let mut info = self.adapter.info();
-        info.mptcp = self.multipath;
-        info.tfo = self.fast_open;
+        info.mptcp = self.options.multipath;
+        info.tfo = self.options.fast_open;
         info
     }
 }
@@ -346,6 +350,11 @@ fn parse_base_proxy(
         })
         .map_err(|error| error.to_string())?
         .unwrap_or(false);
+    let mut options = ProxyDialOptions {
+        multipath,
+        fast_open,
+        ..Default::default()
+    };
     if proxy_type == "reject" {
         return Ok(Arc::new(RejectAdapter::named(name)));
     }
@@ -369,29 +378,18 @@ fn parse_base_proxy(
         return Ok(ConfiguredProxy::wrap(
             Arc::new(dns::DnsAdapter::new(name)),
             None,
-            multipath,
-            fast_open,
+            options,
         ));
     }
     if proxy_type == "gost-relay" {
         let adapter = gost::GostRelay::from_config(name, &decoder, home)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     if proxy_type == "sudoku" {
         let adapter = sudoku::SudokuAdapter::from_config(name, &decoder)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     if proxy_type == "mieru" {
         let adapter = mieru::Mieru::from_config(name, &decoder)?;
@@ -399,12 +397,7 @@ fn parse_base_proxy(
             .get_string_opt("dialer-proxy")
             .map_err(|error| error.to_string())?
             .filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(feature = "proto-openvpn")]
     if proxy_type == "openvpn" {
@@ -413,34 +406,19 @@ fn parse_base_proxy(
             .get_string_opt("dialer-proxy")
             .map_err(|error| error.to_string())?
             .filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(feature = "proto-wireguard")]
     if proxy_type == "wireguard" {
         let adapter = wireguard::WireGuard::from_config(name, &decoder)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(feature = "proto-easytier")]
     if proxy_type == "easytier" {
         let adapter = easytier::EasyTier::from_config(name, &decoder, home)?;
         let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(native_tailscale)]
     if proxy_type == "tailscale" {
@@ -449,12 +427,7 @@ fn parse_base_proxy(
             .get_string_opt("dialer-proxy")
             .map_err(|error| error.to_string())?
             .filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(feature = "proto-zerotier")]
     if proxy_type == "zerotier" {
@@ -463,12 +436,7 @@ fn parse_base_proxy(
             .get_string_opt("dialer-proxy")
             .map_err(|error| error.to_string())?
             .filter(|name| !name.is_empty());
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            upstream,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), upstream, options));
     }
     #[cfg(not(feature = "proto-naive"))]
     if proxy_type == "naive" {
@@ -502,12 +470,7 @@ fn parse_base_proxy(
             ),
         };
         let adapter = DirectAdapter::with_config(name, ProxyType::Direct, config);
-        return Ok(ConfiguredProxy::wrap(
-            Arc::new(adapter),
-            None,
-            multipath,
-            fast_open,
-        ));
+        return Ok(ConfiguredProxy::wrap(Arc::new(adapter), None, options));
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
@@ -520,6 +483,16 @@ fn parse_base_proxy(
         .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
 
+    if matches!(
+        proxy_type.as_str(),
+        "http" | "socks5" | "snell" | "ss" | "ssr" | "trojan" | "vless" | "vmess"
+    ) {
+        let family = decoder
+            .get_string_opt("ip-version")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        options.ip_preference = DirectIpPreference::from_config(&family);
+    }
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {
         "anytls" => Arc::new(anytls::AnyTlsAdapter::from_config(
             name, server, port, map, home,
@@ -589,7 +562,5 @@ fn parse_base_proxy(
         other => return Err(format!("unsupported proxy type `{other}` for `{name}`")),
     };
     let upstream = get_str(map, "dialer-proxy").filter(|name| !name.is_empty());
-    Ok(ConfiguredProxy::wrap(
-        adapter, upstream, multipath, fast_open,
-    ))
+    Ok(ConfiguredProxy::wrap(adapter, upstream, options))
 }

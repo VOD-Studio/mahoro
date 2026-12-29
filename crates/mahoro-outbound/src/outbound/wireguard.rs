@@ -30,7 +30,7 @@ use tokio::time::Instant;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, resolve_udp_target,
 };
 
 use self::socket::{BindBackoff, Transport};
@@ -178,7 +178,7 @@ impl WireGuard {
                     dst_port: config.port,
                     ..Default::default()
                 };
-                super::proxy_query(resolve_direct_udp_target(
+                super::proxy_query(resolve_udp_target(
                     context.resolver.proxy_server(),
                     &metadata,
                     self.preference,
@@ -349,8 +349,7 @@ impl WireGuard {
                 })
                 .await;
         }
-        let address =
-            resolve_direct_udp_target(&context.resolver, metadata, self.preference).await?;
+        let address = resolve_udp_target(&context.resolver, metadata, self.preference).await?;
         Ok((runtime.stack.connect_tcp(address).await?, address))
     }
 }
@@ -511,18 +510,17 @@ impl ProxyAdapter for WireGuard {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             let runtime = self.ready(context).await?;
+            let resolution = UdpResolution::Main(self.preference);
             let destination = match &runtime.dns {
                 Some(dns) => dns.udp_target(metadata).await?,
-                None => {
-                    resolve_direct_udp_target(&context.resolver, metadata, self.preference).await?
-                }
+                None => resolution.resolve(&context.resolver, metadata).await?,
             };
             let socket = runtime.stack.bind_udp().await?;
             Ok(TrackedDatagram::new(
                 self,
                 Box::new(WireGuardDatagram { socket, runtime }),
                 destination,
-                Default::default(),
+                resolution,
                 String::new(),
             ))
         })

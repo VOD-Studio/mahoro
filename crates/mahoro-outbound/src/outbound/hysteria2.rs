@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution,
     with_pending_handshake,
 };
 
@@ -404,7 +404,8 @@ impl ProxyAdapter for Hysteria2 {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.config.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let session = self.session(context).await?;
             let association = session.associate(self.udp_mtu)?;
             Ok(TrackedDatagram::new(
@@ -414,7 +415,7 @@ impl ProxyAdapter for Hysteria2 {
                     initial: destination,
                 }),
                 destination,
-                Default::default(),
+                resolution,
                 session.remote_addr().ip().to_string(),
             ))
         })

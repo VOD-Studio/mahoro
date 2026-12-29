@@ -45,8 +45,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 use super::{quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
@@ -1201,7 +1200,11 @@ impl ProxyAdapter for SudokuAdapter {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             validate_destination(metadata)?;
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(match &self.mode {
+                SudokuMode::V1 { endpoint, .. } => endpoint.ip_preference,
+                SudokuMode::V2(v2) => v2.ip_preference,
+            });
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             match &self.mode {
                 SudokuMode::V1 {
                     endpoint,
@@ -1215,7 +1218,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(uot::Client::new(stream)),
                         destination,
-                        Default::default(),
+                        resolution,
                         endpoint.host.clone(),
                     ))
                 }
@@ -1225,7 +1228,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(V2DatagramSocket(dgrams)),
                         destination,
-                        Default::default(),
+                        resolution,
                         v2.host.clone(),
                     ))
                 }

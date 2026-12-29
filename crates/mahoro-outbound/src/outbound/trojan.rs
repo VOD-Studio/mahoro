@@ -24,7 +24,7 @@ use super::{
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -247,7 +247,8 @@ impl ProxyAdapter for TrojanAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let destination = resolution.resolve(&ctx.resolver, metadata).await?;
             let target = metadata_to_socks_addr(metadata)?;
             let stream = self.connect_stream(ctx).await?;
             let socket = TrojanUdp::connect(stream, &self.hex_key, &target).await?;
@@ -255,7 +256,7 @@ impl ProxyAdapter for TrojanAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                Default::default(),
+                resolution,
                 self.server.clone(),
             ))
         })

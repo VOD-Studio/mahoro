@@ -173,15 +173,18 @@ func serveShadow(conn *quic.Conn) {
 
 func main() {
 	kind := os.Args[1]
-	const local = "127.0.0.1:0"
+	local := "127.0.0.1:0"
+	if len(os.Args) > 2 && os.Args[2] == "ipv6" {
+		local = "[::1]:0"
+	}
 	switch kind {
 	case "uot1", "uot2", "mux", "xudp":
-		listener := must(net.Listen("tcp4", local))
+		listener := must(net.Listen("tcp", local))
 		fmt.Println(listener.Addr())
 		serveStream(kind, must(listener.Accept()))
 		return
 	}
-	socket := must(net.ListenPacket("udp4", local))
+	socket := must(net.ListenPacket("udp", local))
 	if kind == "ss" {
 		fmt.Println(socket.LocalAddr())
 		var buf [1024]byte

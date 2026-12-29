@@ -28,7 +28,7 @@ use super::{
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -630,7 +630,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = match self.udp_transport {
                 ShadowsocksUdpTransport::Stream(version) => {
                     let stream = self.connect_stream(&version.destination(), ctx).await?;
@@ -695,7 +696,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 self,
                 socket,
                 target,
-                Default::default(),
+                resolution,
                 self.server.clone(),
             ))
         })

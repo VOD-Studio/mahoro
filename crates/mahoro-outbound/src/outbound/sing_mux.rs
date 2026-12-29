@@ -14,7 +14,7 @@ use mahoro_transport::sing_mux::{
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, ProxyAdapter, ProxyInfo, ProxyType, RematchTarget, TrackedDatagram,
-    resolve_direct_udp_target, with_remote_ip,
+    UdpResolution, with_remote_ip,
 };
 
 pub(super) struct SingMuxAdapter {
@@ -229,8 +229,8 @@ impl ProxyAdapter for SingMuxAdapter {
             return self.adapter.dial_datagram(metadata, ctx);
         }
         Box::pin(async move {
-            let destination =
-                resolve_direct_udp_target(&ctx.resolver, metadata, self.ip_preference).await?;
+            let resolution = UdpResolution::Main(self.ip_preference);
+            let destination = resolution.resolve(&ctx.resolver, metadata).await?;
             let (socket, _) = self
                 .client
                 .connect_udp(destination, || self.dial_carrier(ctx))
@@ -239,7 +239,7 @@ impl ProxyAdapter for SingMuxAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                Default::default(),
+                resolution,
                 self.server.clone(),
             ))
         })

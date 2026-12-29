@@ -19,13 +19,15 @@ target = SOCKS["target"]
 
 
 class DualStack(socketserver.BaseRequestHandler):
+    v4, v6 = V4, V6
+
     def handle(self):
         wire, sock = self.request
         end = DNS["name_end"](wire, 12)
         kind, cls = struct.unpack_from("!HH", wire, end)
         assert cls == 1 and kind in (1, 28)
         first = wire[13:13 + wire[12]].lower()
-        data = socket.inet_aton(V4) if kind == 1 else socket.inet_pton(socket.AF_INET6, V6)
+        data = socket.inet_aton(self.v4) if kind == 1 else socket.inet_pton(socket.AF_INET6, self.v6)
         self.server.queries.append((first.decode(), kind))
         answer = b""
         if not first.startswith(b"only6") or kind != 1:

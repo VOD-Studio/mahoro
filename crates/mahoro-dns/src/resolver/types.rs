@@ -21,7 +21,7 @@ use mahoro_net::dialer::DialOptions;
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket, scoped_socket_address};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::TlsClientOptions;
-use rand::seq::{IndexedRandom, IteratorRandom};
+use rand::seq::IteratorRandom;
 
 #[cfg(feature = "embed")]
 use super::observation::{self, QueryTrace};
@@ -499,12 +499,6 @@ pub struct ResolveResult {
 }
 
 impl ResolveResult {
-    /// Selects one address without imposing an address-family preference.
-    #[must_use]
-    pub fn choose_any_ip(&self) -> Option<IpAddr> {
-        self.ips.choose(&mut rand::rng()).map(IpAddr::to_canonical)
-    }
-
     /// Selects one address at random in the preferred family, falling back to the other family.
     #[must_use]
     pub fn choose_ip(&self, preferred: IpFamily) -> Option<IpAddr> {

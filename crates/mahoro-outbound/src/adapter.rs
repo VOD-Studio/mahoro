@@ -567,6 +567,7 @@ impl PartialEq for DialHop {
 pub struct DialContext {
     pub dialer: Arc<Dialer>,
     pub resolver: Arc<DnsResolver>,
+    pub(crate) ip_preference: DirectIpPreference,
     proxy_dialer: Option<Arc<dyn ProxyDialer>>,
     upstream_proxy: Option<Arc<DialHop>>,
     visited_proxies: Vec<Arc<DialHop>>,
@@ -597,6 +598,7 @@ impl PooledDialContext {
 
     pub(crate) fn matches(&self, context: &DialContext) -> bool {
         if self.context.dialer != context.dialer
+            || self.context.ip_preference != context.ip_preference
             || !Arc::ptr_eq(&self.context.resolver, &context.resolver)
             || self.context.upstream_proxy != context.upstream_proxy
             || self.context.enrollment != context.enrollment
@@ -679,6 +681,7 @@ impl DialContext {
         Self {
             dialer,
             resolver,
+            ip_preference: DirectIpPreference::DualStack,
             proxy_dialer: None,
             upstream_proxy: None,
             visited_proxies: Vec::new(),
@@ -847,6 +850,7 @@ impl DialContext {
         })?;
         let mut next = self.clone();
         next.upstream_proxy = None;
+        next.ip_preference = DirectIpPreference::DualStack;
         next.visited_proxies.push(hop.clone());
         Ok(Some((name, dialer.as_ref(), next)))
     }
@@ -963,25 +967,8 @@ pub trait DatagramSocket: Send + Sync {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>>;
 }
 
-pub async fn resolve_udp_target(
-    resolver: &DnsResolver,
-    metadata: &Metadata,
-) -> io::Result<SocketAddr> {
-    let ip = if let Some(ip) = metadata.dst_ip {
-        ip
-    } else {
-        resolver
-            .resolve_real_ip(&metadata.host)
-            .await
-            .map_err(io::Error::other)?
-            .choose_ip(IpFamily::V4)
-            .ok_or_else(|| io::Error::other("UDP destination did not resolve"))?
-    };
-    Ok(SocketAddr::new(ip.to_canonical(), metadata.dst_port))
-}
-
 /// Address family policy for a configured outbound.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectIpPreference {
     #[default]
     DualStack,
@@ -1040,9 +1027,7 @@ impl UdpResolution {
         metadata: &Metadata,
     ) -> io::Result<SocketAddr> {
         match self {
-            Self::Main(preference) => {
-                resolve_direct_udp_target(resolver, metadata, preference).await
-            }
+            Self::Main(preference) => resolve_udp_target(resolver, metadata, preference).await,
             Self::Direct(preference) => {
                 let direct = resolver.direct();
                 with_query_initiator(QueryInitiator::Direct, async {
@@ -1056,8 +1041,7 @@ impl UdpResolution {
                     {
                         return resolve_udp_host(direct, metadata, preference).await;
                     }
-                    resolve_direct_udp_target(direct.unwrap_or(resolver), metadata, preference)
-                        .await
+                    resolve_udp_target(direct.unwrap_or(resolver), metadata, preference).await
                 })
                 .await
             }
@@ -1065,7 +1049,7 @@ impl UdpResolution {
     }
 }
 
-pub async fn resolve_direct_udp_target(
+pub async fn resolve_udp_target(
     resolver: &DnsResolver,
     metadata: &Metadata,
     preference: DirectIpPreference,
@@ -1083,7 +1067,7 @@ pub async fn resolve_direct_udp_target(
     resolve_udp_host(resolver, metadata, preference).await
 }
 
-async fn resolve_udp_host(
+pub(crate) async fn resolve_udp_host(
     resolver: &DnsResolver,
     metadata: &Metadata,
     preference: DirectIpPreference,

@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use super::{ech, quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayStore, DialContext, DirectIpPreference, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,7 +418,8 @@ impl ProxyAdapter for Naive {
                     "Naive UDP-over-TCP is disabled",
                 ));
             }
-            let destination: SocketAddr = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.endpoint.preference);
+            let destination: SocketAddr = resolution.resolve(&ctx.resolver, metadata).await?;
             let uot_target = self.uot_version.destination().to_string();
             let stream = self.open_target(&uot_target, ctx).await?;
             let socket = UotClient::connect(stream, self.uot_version, destination).await?;
@@ -426,7 +427,7 @@ impl ProxyAdapter for Naive {
                 self,
                 Box::new(socket),
                 destination,
-                Default::default(),
+                resolution,
                 self.endpoint.server.clone(),
             ))
         })

@@ -27,8 +27,7 @@ use tokio::time::timeout;
 use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 pub(super) struct Tuic {
@@ -474,7 +473,8 @@ impl ProxyAdapter for Tuic {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.config.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let (socket, peer): (Box<dyn DatagramSocket>, IpAddr) =
                 if let Some(version) = self.udp_over_stream {
                     // The UoT request keeps the resolved IP beside the special host name.
@@ -493,7 +493,7 @@ impl ProxyAdapter for Tuic {
                 self,
                 socket,
                 destination,
-                Default::default(),
+                resolution,
                 peer.to_string(),
             ))
         })

@@ -28,8 +28,7 @@ use tokio::time::{Instant, timeout_at};
 use super::{metadata_to_socks_addr, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 mod resumption;
@@ -477,7 +476,8 @@ impl ProxyAdapter for ShadowQuic {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let client = self.client(context).await?;
             let association = client.associate(self.udp_over_stream).await?;
             Ok(TrackedDatagram::new(
@@ -487,7 +487,7 @@ impl ProxyAdapter for ShadowQuic {
                     initial: destination,
                 }),
                 destination,
-                Default::default(),
+                resolution,
                 client.peer_ip().to_string(),
             ))
         })

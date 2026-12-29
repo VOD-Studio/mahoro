@@ -39,7 +39,7 @@ use super::{
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_pending_handshake,
+    TrackedDatagram, UdpResolution, with_pending_handshake,
 };
 
 #[derive(Debug)]
@@ -547,7 +547,8 @@ impl ProxyAdapter for VlessAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = if let Some(encryption) = &self.encryption {
                 let stream = self.connect_stream(ctx).await?;
                 let enc = encryption.handshake(stream).await?;
@@ -660,7 +661,7 @@ impl ProxyAdapter for VlessAdapter {
                 self,
                 socket,
                 target,
-                Default::default(),
+                resolution,
                 self.server.clone(),
             ))
         })
