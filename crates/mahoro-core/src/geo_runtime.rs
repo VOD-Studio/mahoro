@@ -123,6 +123,16 @@ impl GeoRuntime {
             .fetch_or(previous.used.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    /// 只查询本地国家和 ASN 库。首次查询可能打开文件，宿主需在阻塞线程调用。
+    #[cfg(feature = "embed")]
+    pub fn lookup_ip(&self, ip: std::net::IpAddr) -> (Vec<String>, String) {
+        let ip = ip.to_canonical();
+        (
+            self.ips.lookup_code(&self.home, ip),
+            self.asns.lookup_asn(ip),
+        )
+    }
+
     /// 在后台校验并暂存，尚不改变文件或查询结果。同一资源的下一次准备会等到提交或取消。
     #[cfg(feature = "embed")]
     pub async fn prepare_update(

@@ -137,6 +137,8 @@ pub(crate) enum GeoIpRules {
         path: PathBuf,
         loader: Arc<GeoLoader>,
         matchers: Matchers<dyn IpMatcher>,
+        #[cfg(feature = "embed")]
+        reader: Reader<IpReader>,
     },
     Mmdb {
         path: PathBuf,
@@ -151,6 +153,8 @@ impl GeoIpRules {
                 path: Geodata::GeoIp.path(home),
                 loader,
                 matchers: Matchers::default(),
+                #[cfg(feature = "embed")]
+                reader: Reader::default(),
             }
         } else {
             Self::Mmdb {
@@ -173,6 +177,7 @@ impl GeoIpRules {
                 path,
                 loader,
                 matchers,
+                ..
             } => {
                 dat_matcher(path, loader, matchers, country)?;
             }
@@ -223,6 +228,7 @@ impl GeoIpRules {
                 path,
                 loader,
                 matchers,
+                ..
             } => dat_matcher(path, loader, matchers, country)
                 .ok()
                 .map(|matcher| matcher.match_ip(ip)),
@@ -239,9 +245,25 @@ impl GeoIpRules {
     }
 
     pub(crate) fn install_mmdb(&self, candidate: Arc<IpReader>) {
-        if let Self::Mmdb { reader, .. } = self {
-            reader.install(candidate);
+        match self {
+            Self::Mmdb { reader, .. } => reader.install(candidate),
+            #[cfg(feature = "embed")]
+            Self::Dat { reader, .. } => reader.install(candidate),
+            #[cfg(not(feature = "embed"))]
+            Self::Dat { .. } => {}
         }
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn lookup_code(&self, home: &Path, ip: IpAddr) -> Vec<String> {
+        // DAT 匹配器只能按指定标签判断归属。详情反查用本地 MMDB，不遍历规则或触发下载。
+        let reader = match self {
+            Self::Mmdb { path, reader } => open_reader(path, reader, |path| IpReader::open(path)),
+            Self::Dat { reader, .. } => open_reader(home, reader, |home| {
+                IpReader::open(Geodata::Mmdb.path(home))
+            }),
+        };
+        reader.map_or_else(|_| Vec::new(), |reader| reader.lookup_code(ip))
     }
 
     pub(crate) fn count(&self, country: &str) -> usize {
@@ -250,6 +272,7 @@ impl GeoIpRules {
                 path,
                 loader,
                 matchers,
+                ..
             } if country != "lan" => {
                 dat_matcher(path, loader, matchers, country).map_or(0, |matcher| matcher.count())
             }
@@ -290,6 +313,22 @@ impl AsnRules {
         let (asn, organization) = reader.lookup_asn(ip);
         *slot = format!("{asn} {organization}");
         asn == expected
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn lookup_asn(&self, ip: IpAddr) -> String {
+        let Ok(reader) = self.reader() else {
+            return String::new();
+        };
+        let (mut asn, organization) = reader.lookup_asn(ip);
+        if asn.is_empty() || asn == "0" {
+            return String::new();
+        }
+        if !organization.is_empty() {
+            asn.push(' ');
+            asn.push_str(&organization);
+        }
+        asn
     }
 
     pub(crate) fn install(&self, candidate: Arc<AsnReader>) {

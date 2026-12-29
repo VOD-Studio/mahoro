@@ -110,6 +110,24 @@ fn asn(number: u16) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn detail_lookup_uses_local_readers_without_geo_rules_and_follows_updates() {
+    for dat in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(home.join("geoip.metadb"), country("cn")).unwrap();
+        let tunnel = tunnel(home, dat, "");
+        let geo = tunnel.geo_runtime().unwrap();
+        let target = "192.0.2.1".parse().unwrap();
+        assert_eq!(geo.lookup_ip(target), (vec!["cn".into()], String::new()));
+        install(&tunnel, Geodata::Asn, asn(64512)).await;
+        install(&tunnel, Geodata::Mmdb, country("us")).await;
+        assert_eq!(geo.lookup_ip(target), (vec!["us".into()], "64512".into()));
+        assert_eq!(geo.lookup_ip([1, 2, 3, 4].into()), Default::default());
+        assert_eq!(rule(&tunnel, "", "192.0.2.1").await, 1);
+    }
+}
+
+#[tokio::test]
 async fn dat_commit_replaces_only_its_own_generation() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
