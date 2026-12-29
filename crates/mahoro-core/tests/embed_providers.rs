@@ -252,6 +252,9 @@ proxy-providers:
             assert!(!request.contains("if-none-match"));
             changed.shutdown_providers().await;
         }
+        drop(restored);
+        drop(tunnel);
+        drop(cache);
         let cached = fs::read(&cache_path).unwrap();
         for secret in ["key-marker", "other-marker", "secret-marker"] {
             assert!(
