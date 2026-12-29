@@ -163,6 +163,8 @@ impl Tunnel {
                         .dns_rule_providers
                         .contains(name)
                         .then_some(&tunnel.resolver),
+                    tunnel.cache(),
+                    &tunnel.provider_tasks,
                 );
                 if let Err(error) = provider.initialize_local().await {
                     eprintln!("initialize rule provider {name}: {error}");

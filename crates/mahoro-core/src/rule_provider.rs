@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
+#[cfg(feature = "embed")]
+use crate::cache::rules::RuleCache;
 use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
 use crate::resource::bundle::BundleEntry;
@@ -48,6 +50,8 @@ struct Updates {
     sender: watch::Sender<()>,
     #[cfg(feature = "embed")]
     resolver: std::sync::Weak<mahoro_dns::resolver::DnsResolver>,
+    #[cfg(feature = "embed")]
+    cache: Option<RuleCache>,
 }
 
 enum Source {
@@ -137,6 +141,8 @@ impl RuleProvider {
                 sender: updates,
                 #[cfg(feature = "embed")]
                 resolver: std::sync::Weak::new(),
+                #[cfg(feature = "embed")]
+                cache: None,
             }),
             update_lock: tokio::sync::Mutex::new(()),
             rules_fast: ArcSwap::new(Arc::clone(&rules)),
@@ -313,6 +319,8 @@ impl RuleProvider {
         &self,
         updates: &watch::Sender<()>,
         resolver: Option<&Arc<mahoro_dns::resolver::DnsResolver>>,
+        cache: Option<&Arc<crate::cache::CacheStore>>,
+        tasks: &Arc<crate::resource::ProviderRuntime>,
     ) {
         let mut current = self
             .updates
@@ -322,6 +330,7 @@ impl RuleProvider {
             current.sender = updates.clone();
         }
         current.resolver = resolver.map(Arc::downgrade).unwrap_or_default();
+        current.cache = RuleCache::bind(cache, tasks, self.behavior, self.format);
     }
 
     async fn update_local(&self) -> Result<bool, String> {
@@ -412,7 +421,7 @@ impl RuleProvider {
             self.mark_updated();
             return Ok(false);
         };
-        self.publish(update.content, update.hash, Some(update.file), None)
+        self.publish(update.content, update.hash, Some(update.file), None, false)
             .await?;
         Ok(true)
     }
@@ -423,6 +432,7 @@ impl RuleProvider {
         hash: [u8; 32],
         staged: Option<crate::resource::StagedFile>,
         modified: Option<OffsetDateTime>,
+        cache_hit: bool,
     ) -> Result<(), String> {
         let rules = if let Some(geo) = &self.geo {
             let rules = geo.prepare_provider(&self.name, rules, true).await?;
@@ -455,6 +465,12 @@ impl RuleProvider {
         if let Some(resolver) = updates.resolver.upgrade() {
             resolver.flush_cache();
         }
+        #[cfg(feature = "embed")]
+        if !cache_hit && let Some(cache) = &updates.cache {
+            cache.schedule(hash, &self.rules_fast.load());
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = cache_hit;
         updates.sender.send_replace(());
         Ok(())
     }
@@ -472,13 +488,25 @@ impl RuleProvider {
         let behavior = self.behavior;
         let format = self.format;
         let previous = self.hash();
-        let (rules, hash, modified, staged) = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "embed")]
+        let cache = self
+            .updates
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache
+            .clone();
+        let (rules, hash, modified, staged, cache_hit) = tokio::task::spawn_blocking(move || {
             let parse_owned = |bytes: Vec<u8>, modified| {
                 let hash = Sha256::digest(&bytes).into();
-                let rules = (Some(hash) != previous)
-                    .then(|| parse_rules_owned(bytes, behavior, format))
-                    .transpose()?;
-                Ok::<_, String>((rules, hash, modified, None))
+                if Some(hash) == previous {
+                    return Ok::<_, String>((None, hash, modified, None, false));
+                }
+                #[cfg(feature = "embed")]
+                if let Some(rules) = cache.as_ref().and_then(|cache| cache.load(hash)) {
+                    return Ok((Some(rules), hash, modified, None, true));
+                }
+                let rules = parse_rules_owned(bytes, behavior, format)?;
+                Ok((Some(rules), hash, modified, None, false))
             };
             let local = file
                 .read()
@@ -492,7 +520,7 @@ impl RuleProvider {
                 let rules = (Some(hash) != previous)
                     .then(|| parse_rules(&bytes, behavior, format))
                     .transpose()?;
-                Ok::<_, String>((rules, hash, modified, Some(file.stage(&bytes)?)))
+                Ok::<_, String>((rules, hash, modified, Some(file.stage(&bytes)?), false))
             };
             match extract() {
                 Ok(parsed) => Ok(parsed),
@@ -510,7 +538,8 @@ impl RuleProvider {
             local_time::now()
         };
         if let Some(rules) = rules {
-            self.publish(rules, hash, staged, Some(updated_at)).await?;
+            self.publish(rules, hash, staged, Some(updated_at), cache_hit)
+                .await?;
             Ok(true)
         } else {
             self.state

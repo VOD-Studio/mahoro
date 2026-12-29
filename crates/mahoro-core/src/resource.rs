@@ -73,6 +73,8 @@ pub(crate) struct ProviderRuntime {
     tasks: TaskTracker,
     stop: CancellationToken,
     initialized: tokio::sync::OnceCell<()>,
+    #[cfg(feature = "embed")]
+    cache_writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ProviderRuntime {
@@ -108,6 +110,22 @@ impl ProviderRuntime {
                 () = stop.cancelled() => {}
                 () = job => {}
             }
+        });
+    }
+
+    // 排队不占阻塞线程，正在写入的事务由 shutdown 等待，不能跨代持有数据库。
+    #[cfg(feature = "embed")]
+    pub(crate) fn write_cache(&self, write: impl FnOnce() + Send + 'static) {
+        let Some(ticket) = self.register() else {
+            return;
+        };
+        let writer = self.cache_writer.clone();
+        tokio::spawn(async move {
+            let guard = writer.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _hold = (ticket, guard);
+                write();
+            });
         });
     }
 

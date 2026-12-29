@@ -21,6 +21,8 @@ use redb::{
 };
 
 pub mod logbook;
+#[cfg(feature = "embed")]
+pub(crate) mod rules;
 
 /// Default cache filename in the Mahoro home directory (ADR-009).
 pub const DEFAULT_CACHE_FILENAME: &str = "mahoro-cache.redb";
@@ -203,6 +205,8 @@ fn session_error<T>(error: TryLockError<T>) -> redb::Error {
 /// 本地 redb 缓存，默认使用磁盘文件 `mahoro-cache.redb`。
 pub struct CacheStore {
     db: CacheDatabase,
+    #[cfg(feature = "embed")]
+    rule_hits: std::sync::atomic::AtomicUsize,
     // None 表示由宿主管理选择，配置热切换也不能启用全局 selected 表。
     store_selected: Option<AtomicBool>,
     active_fakeip_ranges: RwLock<ActiveFakeIpRanges>,
@@ -348,6 +352,8 @@ impl CacheStore {
                     last_reopen: None,
                 }),
             },
+            #[cfg(feature = "embed")]
+            rule_hits: std::sync::atomic::AtomicUsize::new(0),
             store_selected,
             active_fakeip_ranges: RwLock::default(),
         })
