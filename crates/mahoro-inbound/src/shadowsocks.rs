@@ -245,8 +245,12 @@ impl ShadowsocksService {
         sessions: UdpSessions,
         current_tunnel: impl Fn() -> Arc<Tunnel>,
     ) -> io::Result<()> {
+        let ss2022 = match &self.protocol {
+            Protocol::Aead2022 { udp, .. } => Some(udp.as_ref()),
+            _ => None,
+        };
         sessions
-            .serve_decoded_datagrams(socket, |_, packet| {
+            .serve_decoded_datagrams(socket, ss2022, |_, packet| {
                 let (target, payload, user, format) = match &self.protocol {
                     Protocol::Aead { cipher, keys } => {
                         let (index, target, payload) =

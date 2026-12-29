@@ -138,11 +138,55 @@ rules: ["MATCH,Choose"]
             print(f"{binary}: {method} {name} UDP, authentication, replay and roaming passed", flush=True)
 
 
+def retention(binary, original, dest):
+    """No new packets should be necessary to reclaim the 300-second session state."""
+    bench = runpy.run_path(str(cases / "benchmark-connection-memory.py"))
+    ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
+    method, password = METHODS[0]
+    server = f"mixed-port: {mixed}\nmode: direct\nfind-process-mode: off\nlog-level: warning\nlisteners:"
+    server += outbound["listener"]("local", method, password, port)
+    client = f"mixed-port: {client_mixed}\nmode: rule\nfind-process-mode: off\nlog-level: warning\nproxies:"
+    client += outbound["proxy"]("Test", method, password, port) + '\nrules: ["MATCH,Test"]\n'
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        counter = stack.enter_context(bench["probe"]["measure"](bench["probe"]["build"](tmp)))
+        _, process = stack.enter_context(daemon(binary, server, ctl, mixed, env=counter.env, with_process=True))
+        stack.enter_context(daemon(original, client, client_ctl, client_mixed))
+        clients = [start_client(stack, listen="127.0.0.2") for _ in range(256)]
+        idle = bench["sample"](process.pid, counter)
+        for i, sock in enumerate(clients):
+            outbound["exchange"](sock, client_mixed, dest, i.to_bytes(4, "big"))
+        last = time.monotonic()
+        assert len(outbound["snapshot"](ctl)["connections"]) == len(clients)
+
+        def quiet(age):
+            time.sleep(max(0, last + age - time.monotonic()))
+            assert time.monotonic() - last < age + 2
+            assert process.poll() is None
+            row = bench["sample"](process.pid, counter)
+            assert row["socket_fds"] == idle["socket_fds"]
+            assert not outbound["snapshot"](ctl)["connections"]
+            return row["live_usable_bytes"]
+
+        settled, retained, expired = quiet(75), quiet(290), quiet(375)
+        print(f"{binary}: SS2022 live heap after 75/290/375 idle seconds: "
+              f"{settled}/{retained}/{expired} bytes", flush=True)
+        # The forwarding sockets are gone at all three checkpoints. The
+        # client state must survive until its own deadline, then be freed.
+        growth = settled - idle["live_usable_bytes"]
+        assert growth > 0 and retained - idle["live_usable_bytes"] >= growth * 0.9
+        assert expired - idle["live_usable_bytes"] < growth / 2
+        outbound["exchange"](clients[0], client_mixed, dest, b"resume")
+        assert len(outbound["snapshot"](ctl)["connections"]) == 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--retention", action="store_true", help="check 375 seconds of real silence on Linux/glibc")
     args = parser.parse_args()
+    if args.retention and (not args.build or not __debug__):
+        parser.error("--retention needs a build and assertions enabled")
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         udp = [stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
@@ -150,6 +194,8 @@ def main():
         for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), original, [target(LOOPBACK, port) for port in udp])
+        if args.retention:
+            retention(str(Path(args.build).resolve()), original, target(LOOPBACK, udp[0]))
 
 
 if __name__ == "__main__":

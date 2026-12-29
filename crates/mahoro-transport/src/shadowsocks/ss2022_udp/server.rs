@@ -10,7 +10,6 @@ use super::{
     seal_xchacha, unix_timestamp,
 };
 
-const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 const MIN_PACKET_SIZE: usize = 30;
 
 /// Authenticated request and the reply state for its Shadowsocks UDP session.
@@ -38,8 +37,20 @@ enum RequestCipher {
 }
 
 struct Sessions {
-    clients: HashMap<u64, ClientSession>,
+    // The replay window alone is 1 KiB. A sparse table must not retain one
+    // window per bucket when only a few clients survive a traffic peak.
+    clients: HashMap<u64, Box<ClientSession>>,
     last_cleanup: Instant,
+}
+
+impl Sessions {
+    fn expire_idle(&mut self, now: Instant) {
+        self.clients.retain(|_, entry| !entry.expired(now));
+        if self.clients.is_empty() {
+            self.clients.shrink_to_fit();
+        }
+        self.last_cleanup = now;
+    }
 }
 
 struct ClientSession {
@@ -51,6 +62,15 @@ struct ClientSession {
 }
 
 impl Ss2022UdpServer {
+    /// Lifetime of an inactive client session and its reply affinity.
+    pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+    /// Reclaim expired receive state even when the listener has gone quiet.
+    pub fn expire_idle_sessions(&self) {
+        let mut sessions = self.sessions.lock().expect("Shadowsocks 2022 UDP sessions");
+        sessions.expire_idle(Instant::now());
+    }
+
     /// Builds a server from a validated SS2022 cipher and normalized keys.
     pub(in crate::shadowsocks) fn new<'a>(
         kind: SsCipherKind,
@@ -154,9 +174,9 @@ impl Ss2022UdpServer {
         let packet = read_u64(&header[8..]);
         let mut sessions = self.sessions.lock().expect("Shadowsocks 2022 UDP sessions");
         let now = Instant::now();
-        if now.duration_since(sessions.last_cleanup) >= SESSION_TIMEOUT {
-            sessions.clients.retain(|_, entry| !entry.expired(now));
-            sessions.last_cleanup = now;
+        // Standalone transport users may not drive listener maintenance.
+        if now.duration_since(sessions.last_cleanup) >= Self::IDLE_TIMEOUT {
+            sessions.expire_idle(now);
         }
         if sessions
             .clients
@@ -175,7 +195,7 @@ impl Ss2022UdpServer {
 
         let mut session = create(id);
         let datagram = session.decode(packet, open)?;
-        sessions.clients.insert(id, session);
+        sessions.clients.insert(id, Box::new(session));
         Ok(datagram)
     }
 }
@@ -225,7 +245,7 @@ impl ClientSession {
     }
 
     fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.last_seen) >= SESSION_TIMEOUT
+        now.duration_since(self.last_seen) >= Ss2022UdpServer::IDLE_TIMEOUT
     }
 
     fn decode(
@@ -352,6 +372,33 @@ mod tests {
     }
 
     #[test]
+    fn idle_sweep_releases_only_inactive_clients_without_resetting_live_sessions() {
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let key = [0x42; 16];
+        let server = Ss2022UdpServer::new(kind, &key, std::iter::empty());
+        let target = SocksAddr::parse_host_port("127.0.0.1", 53);
+        let active = Ss2022Udp::new(kind, &key, &[]).unwrap();
+        let idle = Ss2022Udp::new(kind, &key, &[]).unwrap();
+        let first = active.encrypt(&target, b"active").unwrap();
+        let live = server.decode(&first).unwrap().reply;
+        let opening = idle.encrypt(&target, b"idle").unwrap();
+        let expired = Arc::downgrade(&server.decode(&opening).unwrap().reply);
+        server
+            .sessions
+            .lock()
+            .unwrap()
+            .clients
+            .get_mut(&idle.session_id)
+            .unwrap()
+            .last_seen -= Ss2022UdpServer::IDLE_TIMEOUT;
+        server.expire_idle_sessions();
+        assert!(expired.upgrade().is_none());
+        assert!(server.decode(&first).is_err());
+        let next = active.encrypt(&target, b"again").unwrap();
+        assert!(Arc::ptr_eq(&live, &server.decode(&next).unwrap().reply));
+    }
+
+    #[test]
     fn commits_authenticated_malformed_packets_and_expires_inactive_sessions() {
         let kind = SsCipherKind::Blake3Aes128Gcm;
         let key = [0x42; 16];
@@ -382,7 +429,7 @@ mod tests {
             .clients
             .get_mut(&client.session_id)
             .unwrap()
-            .last_seen -= SESSION_TIMEOUT;
+            .last_seen -= Ss2022UdpServer::IDLE_TIMEOUT;
         let reopened = server.decode(&opening).unwrap();
         assert!(!Arc::ptr_eq(&first.reply, &reopened.reply));
     }

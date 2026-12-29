@@ -376,6 +376,12 @@ to compare live UDP sessions after a single QUIC Initial and after a fragmented
 flight with retransmissions. It requires Linux/glibc, Go and a C compiler and
 checks replay order, continued forwarding and final socket cleanup.
 
+`shadowsocks-2022-udp-inbound-parity.py --build "$CAND" --retention` adds
+375 seconds of real silence after 256 SS2022 clients exchange data. It
+checks that forwarding sockets drain first, five-minute session state is
+then reclaimed without a new packet, and the listener accepts new traffic.
+Run it in the same isolated Linux/glibc environment with the pinned client.
+
 The Linux TPROXY check needs `ip`, `nft`, glibc and a C compiler. It uses
 one UDP association and 256 origin ports, including empty packets. Each
 established endpoint must survive listener replacement without retaining

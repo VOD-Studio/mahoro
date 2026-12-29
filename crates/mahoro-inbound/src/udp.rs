@@ -15,7 +15,9 @@ use mahoro_core::udp::{UdpPacket, UdpSessionLifetime};
 use mahoro_core::udp_dispatch::{SessionInbox, SessionSender, UdpAssociationId, UdpDispatchKey};
 use mahoro_net::transparent;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
-use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_packet};
+use mahoro_transport::shadowsocks::{
+    Ss2022UdpReply, Ss2022UdpServer, SsCipherKind, encrypt_udp_packet,
+};
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -223,10 +225,18 @@ struct RoamingReply {
 #[derive(Default)]
 struct RoamingReplies {
     entries: HashMap<u64, (Instant, Arc<RoamingReply>)>,
-    last_clean: Option<Instant>,
 }
 
 impl RoamingReplies {
+    fn expire_idle(&mut self) {
+        let now = Instant::now();
+        self.entries
+            .retain(|_, (seen, _)| now.duration_since(*seen) < Ss2022UdpServer::IDLE_TIMEOUT);
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        }
+    }
+
     /// Keep reply affinity independently from the outbound tunnel's idle timer.
     fn update(
         &mut self,
@@ -235,19 +245,10 @@ impl RoamingReplies {
         local: SocketAddr,
         sender: &Arc<ReplySender>,
     ) -> Arc<RoamingReply> {
-        const IDLE: Duration = Duration::from_secs(300);
         let now = Instant::now();
-        if self
-            .last_clean
-            .is_none_or(|last| now.duration_since(last) >= IDLE)
-        {
-            self.entries
-                .retain(|_, (seen, _)| now.duration_since(*seen) < IDLE);
-            self.last_clean = Some(now);
-        }
         let id = codec.client_session_id();
         if let Some((seen, reply)) = self.entries.get_mut(&id)
-            && now.duration_since(*seen) < IDLE
+            && now.duration_since(*seen) < Ss2022UdpServer::IDLE_TIMEOUT
             && Arc::ptr_eq(&reply.codec, &codec)
         {
             *seen = now;
@@ -282,15 +283,16 @@ impl UdpSessions {
         format: UdpReplyFormat,
         inbound: impl for<'a> Fn(SocketAddr, &'a [u8]) -> Option<UdpIngress<'a>>,
     ) -> io::Result<()> {
-        self.serve_decoded_datagrams(socket, |peer, data| {
+        self.serve_decoded_datagrams(socket, None, |peer, data| {
             Some((inbound(peer, data)?, format.clone()))
         })
         .await
     }
 
     pub(crate) async fn serve_decoded_datagrams(
-        self,
+        &self,
         socket: UdpSocket,
+        ss2022: Option<&Ss2022UdpServer>,
         inbound: impl for<'a> Fn(SocketAddr, &'a mut [u8]) -> Option<(UdpIngress<'a>, UdpReplyFormat)>,
     ) -> io::Result<()> {
         let local = socket.local_addr()?;
@@ -303,9 +305,11 @@ impl UdpSessions {
         let mut buffer = PooledBuffer::new(socket_capacity);
         let (bound, mut outgoing) = BoundSocket::new(socket);
         #[cfg(feature = "embed")]
-        let mut roaming = RoamingReplies::default();
+        let roaming = &Mutex::new(RoamingReplies::default());
+        #[cfg(not(feature = "embed"))]
+        let roaming = self.roaming.as_ref();
 
-        crate::listener::serve(async move {
+        let receive = async move {
             loop {
                 let (size, peer) =
                     match recv_datagram(&bound.socket, &mut buffer, &mut outgoing).await {
@@ -322,10 +326,8 @@ impl UdpSessions {
                 {
                     let reply = match format {
                         UdpReplyFormat::Shadowsocks2022(codec) => {
-                            #[cfg(not(feature = "embed"))]
-                            let mut roaming =
-                                self.roaming.lock().expect("Shadowsocks 2022 reply routes");
-                            Reply::Roaming(roaming.update(codec, peer, local, &bound.replies))
+                            let mut routes = roaming.lock().expect("Shadowsocks 2022 reply routes");
+                            Reply::Roaming(routes.update(codec, peer, local, &bound.replies))
                         }
                         format => Reply::Listener {
                             peer,
@@ -334,6 +336,26 @@ impl UdpSessions {
                         },
                     };
                     self.forward(peer, Some(local), ingress, reply, 0);
+                }
+            }
+        };
+        crate::listener::serve(async move {
+            let Some(server) = ss2022 else {
+                return receive.await;
+            };
+            // Never cancel a pending reply write for maintenance. The timer
+            // belongs to the listener and cannot outlive its socket.
+            tokio::pin!(receive);
+            loop {
+                tokio::select! {
+                    result = &mut receive => return result,
+                    () = tokio::time::sleep(Duration::from_secs(60)) => {
+                        server.expire_idle_sessions();
+                        roaming
+                            .lock()
+                            .expect("Shadowsocks 2022 reply routes")
+                            .expire_idle();
+                    }
                 }
             }
         })
@@ -967,6 +989,41 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(tunnel.stats().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_drops_stale_routes_but_keeps_the_roaming_peer_and_socket() {
+        use mahoro_transport::shadowsocks::{Ss2022TcpServer, Ss2022Udp};
+
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let server = Ss2022TcpServer::new(kind, b"AAAAAAAAAAAAAAAAAAAAAA==", std::iter::empty())
+            .unwrap()
+            .udp_server();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let (bound, _outgoing) = BoundSocket::new(socket);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let moved = SocketAddr::from(([127, 0, 0, 1], 4321));
+        let codec = || {
+            let client = Ss2022Udp::new(kind, &[0; 16], &[]).unwrap();
+            let target = SocksAddr::from_socket_addr(local);
+            let packet = client.encrypt(&target, b"hello").unwrap();
+            server.decode(&packet).unwrap().reply
+        };
+
+        let mut routes = RoamingReplies::default();
+        let idle = codec();
+        let id = idle.client_session_id();
+        let stale = Arc::downgrade(&routes.update(idle, peer, local, &bound.replies));
+        let active = codec();
+        let live = routes.update(active.clone(), peer, local, &bound.replies);
+        routes.entries.get_mut(&id).unwrap().0 -= Ss2022UdpServer::IDLE_TIMEOUT;
+        routes.expire_idle();
+        assert!(stale.upgrade().is_none());
+        let continued = routes.update(active, moved, local, &bound.replies);
+        assert!(Arc::ptr_eq(&live, &continued));
+        assert_eq!(*live.peer.lock().unwrap(), moved);
+        assert!(Arc::ptr_eq(&live.sender, &bound.replies));
     }
 
     #[tokio::test]
