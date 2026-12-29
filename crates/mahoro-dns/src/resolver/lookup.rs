@@ -390,7 +390,7 @@ impl DnsResolver {
                 });
             }
 
-            if qtype != RecordType::AAAA || self.ipv6_enabled() {
+            if qtype != RecordType::AAAA || self.client_ipv6_enabled() {
                 let primary = self.primary();
                 let rcode_bypass = if !self.has_any_rcode_server(primary.has_rcode) {
                     false
@@ -666,7 +666,7 @@ impl DnsResolver {
             }
             return Ok(response);
         }
-        if qtype == RecordType::AAAA && !self.ipv6_enabled() {
+        if qtype == RecordType::AAAA && !self.client_ipv6_enabled() {
             return Ok(build_ip_response(req, question));
         }
         self.exchange_for_service(req, domain, state).await

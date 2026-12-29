@@ -111,6 +111,22 @@ rules: ['RULE-SET,inline,group', 'MATCH,DIRECT']
     let RData::AAAA(ip) = v6.data else {
         panic!("expected AAAA")
     };
+    raw.dns.ipv6 = false;
+    tunnel.prepare_runtime_update(raw).unwrap().apply();
+    assert!(resolver.exchange(&aaaa).await.unwrap().answers.is_empty());
+    for linked in [
+        resolver.as_ref(),
+        resolver.direct().unwrap(),
+        resolver.proxy_server(),
+    ] {
+        assert!(linked.ipv6_enabled());
+    }
+    raw.dns.ipv6 = true;
+    tunnel.prepare_runtime_update(raw).unwrap().apply();
+    assert_eq!(
+        resolver.exchange(&aaaa).await.unwrap().answers,
+        [v6.clone()]
+    );
     let cidr = std::mem::take(&mut raw.dns.fake_ip_range6);
     raw.ipv6 = false;
     tunnel.prepare_runtime_update(raw).unwrap().apply();
@@ -165,9 +181,11 @@ async fn system_upstream_toggles_retire_only_the_old_primary_answers() {
         let previous = set_system_dns_provider(Some(Arc::new(SystemDnsProvider::new(move || {
             Ok(vec![addr])
         }))));
-        let mut raw = mahoro_core::config::RawConfig::default();
+        let mut raw = mahoro_core::config::RawConfig {
+            ipv6: false,
+            ..Default::default()
+        };
         raw.dns.enable = true;
-        raw.dns.ipv6 = false;
         raw.dns.use_system_hosts = false;
         raw.dns.nameserver = vec![dns.local_addr().unwrap().to_string()];
         let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();

@@ -37,7 +37,7 @@ pub struct RuntimeUpdate {
     tunnel: Arc<Tunnel>,
     dns: mahoro_dns::resolver::ResolverUpdate,
     ipv6: bool,
-    bootstrap_ipv6: bool,
+    client_ipv6: bool,
     tcp_concurrent: bool,
     unified_delay: bool,
     dialer: Arc<Dialer>,
@@ -54,7 +54,8 @@ impl RuntimeUpdate {
             watchdog.reapply();
         }
         tunnel.resolver.set_ipv6(self.ipv6);
-        tunnel.resolver.set_bootstrap_ipv6(self.bootstrap_ipv6);
+        tunnel.resolver.set_bootstrap_ipv6(self.ipv6);
+        tunnel.resolver.set_client_ipv6(self.client_ipv6);
         tunnel.resolver.set_tcp_concurrent(self.tcp_concurrent);
         tunnel
             .proxy_dialer
@@ -446,7 +447,8 @@ impl Tunnel {
         let dialer = Self::dialer_for(raw);
         let dns = ResolverConfig {
             mode: dns_mode,
-            ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
+            ipv6: raw.ipv6,
+            client_ipv6: !raw.dns.enable || raw.dns.ipv6,
             ipv6_timeout: std::time::Duration::from_millis(raw.dns.ipv6_timeout.into()),
             bootstrap_ipv6: raw.ipv6,
             prefer_h3: raw.dns.prefer_h3,
@@ -591,8 +593,8 @@ impl Tunnel {
         Ok(RuntimeUpdate {
             tunnel: self.clone(),
             dns: self.resolver.prepare_runtime_update(hosts, servers, pool),
-            ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
-            bootstrap_ipv6: raw.ipv6,
+            ipv6: raw.ipv6,
+            client_ipv6: !raw.dns.enable || raw.dns.ipv6,
             tcp_concurrent: raw.tcp_concurrent,
             unified_delay: raw.unified_delay,
             dialer: Self::dialer_for(raw),
@@ -611,9 +613,10 @@ impl Tunnel {
         self.find_process_mode
             .store(raw.find_process_mode as u8, Ordering::Release);
         self.set_sniffer_enabled(raw.sniffer.enable);
-        self.resolver
-            .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
+        self.resolver.set_ipv6(raw.ipv6);
         self.resolver.set_bootstrap_ipv6(raw.ipv6);
+        self.resolver
+            .set_client_ipv6(!raw.dns.enable || raw.dns.ipv6);
         self.resolver.set_tcp_concurrent(raw.tcp_concurrent);
         let dialer = Self::dialer_for(raw);
         self.resolver

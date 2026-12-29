@@ -70,6 +70,7 @@ pub struct DnsResolver {
     initiator: QueryInitiator,
     implicit_system: bool,
     ipv6: AtomicBool,
+    client_ipv6: AtomicBool,
     follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
     #[cfg(feature = "embed")]
@@ -205,6 +206,7 @@ impl DnsResolver {
             response_rules: Box::default(),
             upstream_status: OnceLock::new(),
             ipv6: AtomicBool::new(config.ipv6),
+            client_ipv6: AtomicBool::new(config.client_ipv6),
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             #[cfg(feature = "embed")]
@@ -456,9 +458,19 @@ impl DnsResolver {
         self.bootstrap.ipv6.store(enabled, Ordering::Relaxed);
     }
 
-    fn ipv6_enabled(&self) -> bool {
+    pub fn set_client_ipv6(&self, enabled: bool) {
+        self.client_ipv6.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether application lookups may request IPv6, independently of the DNS listener.
+    #[must_use]
+    pub fn ipv6_enabled(&self) -> bool {
         self.ipv6.load(Ordering::Relaxed)
             && (!self.follow_global_ipv6 || self.bootstrap.ipv6.load(Ordering::Relaxed))
+    }
+
+    fn client_ipv6_enabled(&self) -> bool {
+        self.ipv6_enabled() && self.client_ipv6.load(Ordering::Relaxed)
     }
 
     fn fake_ipv6_enabled(&self) -> bool {
@@ -466,7 +478,7 @@ impl DnsResolver {
         if !self.bootstrap.fake_ipv6.load(Ordering::Relaxed) {
             return false;
         }
-        self.ipv6_enabled()
+        self.client_ipv6_enabled()
     }
 
     pub fn set_tcp_concurrent(&self, enabled: bool) {

@@ -558,7 +558,10 @@ pub enum CacheAlgorithm {
 #[derive(Debug)]
 pub struct ResolverConfig {
     pub mode: DnsMode,
+    /// Global permission to resolve IPv6 application and proxy destinations.
     pub ipv6: bool,
+    /// Additional client-facing AAAA policy; never constrains internal lookups.
+    pub client_ipv6: bool,
     /// Grace period for a late AAAA answer after the A lookup completes.
     pub ipv6_timeout: Duration,
     /// Global IPv6 setting for locating upstream servers.
@@ -588,6 +591,7 @@ impl Default for ResolverConfig {
         Self {
             mode: DnsMode::Normal,
             ipv6: false,
+            client_ipv6: true,
             ipv6_timeout: DEFAULT_IPV6_TIMEOUT,
             bootstrap_ipv6: false,
             prefer_h3: false,

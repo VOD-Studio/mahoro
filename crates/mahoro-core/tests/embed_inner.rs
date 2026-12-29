@@ -134,7 +134,7 @@ async fn cancelling_either_inner_dial_drops_inflight_rule_dns_and_proxy_handshak
     timeout(LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let tunnel = tunnel(&format!("dns:\n  enable: true\n  ipv6: false\n  nameserver: ['tcp://{addr}']\nproxies:\n  - {{name: slow, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\nrules: ['IP-CIDR,192.0.2.0/24,slow', 'MATCH,REJECT']",addr.port()));
+        let tunnel = tunnel(&format!("ipv6: false\ndns:\n  enable: true\n  nameserver: ['tcp://{addr}']\nproxies:\n  - {{name: slow, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\nrules: ['IP-CIDR,192.0.2.0/24,slow', 'MATCH,REJECT']",addr.port()));
         for network in [Network::Tcp, Network::Udp] {
             for dns in [true, false] {
                 let token = CancellationToken::new();
