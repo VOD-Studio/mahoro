@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use prost::Message;
@@ -186,6 +186,7 @@ pub fn emit_entry_bytes<R: Read + Seek>(
 ) -> Result<Vec<u8>, GeodataError> {
     let mut buf = BufReader::with_capacity(16 * 1024, reader);
     let mut varint_buf = Vec::with_capacity(10);
+    let mut name_bytes = Vec::new();
 
     loop {
         let Some(tag) = read_opt_byte(&mut buf)? else {
@@ -205,7 +206,7 @@ pub fn emit_entry_bytes<R: Read + Seek>(
         let code_len = read_varint(&mut buf, &mut varint_buf)?;
         let code_len_usize = usize::try_from(code_len)
             .map_err(|_| GeodataError::InvalidFile("invalid geodata varint length"))?;
-        let mut name_bytes = vec![0u8; code_len_usize];
+        name_bytes.resize(code_len_usize, 0);
         buf.read_exact(&mut name_bytes).map_err(map_eof)?;
 
         let prefix_len = 1u64
@@ -240,9 +241,8 @@ pub fn emit_entry_bytes<R: Read + Seek>(
             .map_err(|_| GeodataError::InvalidFile("invalid geodata varint length"))?
             - i64::try_from(prefix_len)
                 .map_err(|_| GeodataError::InvalidFile("invalid geodata varint length"))?;
-        if skip != 0 {
-            buf.seek(SeekFrom::Current(skip))?;
-        }
+        // 小列表通常已在预读缓冲中，普通 seek 会丢弃后续列表并重复读盘。
+        buf.seek_relative(skip)?;
     }
 }
 
@@ -644,6 +644,26 @@ mod tests {
             ],
         };
         list.encode_to_vec()
+    }
+
+    #[test]
+    fn streaming_scan_skips_large_and_buffered_lists_and_keeps_the_first_match() {
+        let mut list = GeoSiteList::decode(sample_geosite_bytes().as_slice()).unwrap();
+        let expected = list.entry[1].encode_to_vec();
+        let mut large = list.entry[0].clone();
+        large.country_code = "LONGER-NAME".to_owned();
+        large.domain[0].value = "x".repeat(32 * 1024);
+        list.entry.insert(0, large);
+        list.entry.push(GeoSite {
+            country_code: "google".to_owned(),
+            domain: vec![],
+        });
+
+        let mut reader = std::io::Cursor::new(list.encode_to_vec());
+        assert_eq!(
+            super::emit_entry_bytes(&mut reader, "Google").unwrap(),
+            expected
+        );
     }
 
     #[test]
