@@ -36,10 +36,10 @@ pub const AUTHENTICATION_FAILED: u32 = 0xffff_fff1;
 pub const AUTHENTICATION_TIMEOUT: u32 = 0xffff_fff2;
 pub const BAD_COMMAND: u32 = 0xffff_fff3;
 
-/// The reference's packet overhead for an IPv6 address. It leaves out the 2-byte size field, and
-/// every limit derived from it keeps that.
+/// Reference configuration overhead. It omits the 2-byte size field, so it cannot
+/// be used to fit a native packet to the QUIC path.
 pub const PACKET_OVERHEAD: usize = 27;
-/// A UDP relay payload that fits quic-go's 1200-byte datagram after its 3-byte frame header.
+/// The reference's initial UDP payload cap, before adapting to the actual path.
 pub const MAX_FRAG_SIZE: usize = 1200 - PACKET_OVERHEAD - 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,19 +297,34 @@ impl Packet {
         }
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    const FIXED_HEADER: usize = 10;
+
+    fn header_len(&self) -> usize {
+        Self::FIXED_HEADER
+            + if self.address.kind == ATYP_NONE {
+                1
+            } else {
+                self.address.encoded_len()
+            }
+    }
+
+    fn encode_fixed_header(&self, out: &mut Vec<u8>, total: u8, id: u8, size: u16) {
         out.extend_from_slice(&[self.version, PACKET]);
         out.extend_from_slice(&self.assoc_id.to_be_bytes());
         out.extend_from_slice(&self.packet_id.to_be_bytes());
-        out.extend_from_slice(&[self.frag_total, self.frag_id]);
-        out.extend_from_slice(&self.size.to_be_bytes());
+        out.extend_from_slice(&[total, id]);
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_fixed_header(out, self.frag_total, self.frag_id, self.size);
         self.address.encode(out);
         out.extend_from_slice(&self.data);
     }
 
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(10 + self.address.encoded_len() + self.data.len());
+        let mut out = Vec::with_capacity(self.header_len() + self.data.len());
         self.encode(&mut out);
         out
     }

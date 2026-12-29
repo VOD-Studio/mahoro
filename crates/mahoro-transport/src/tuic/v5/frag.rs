@@ -5,64 +5,82 @@ use std::io;
 use mahoro_common::lru::ExpiringLru;
 use quinn_jls::Connection;
 
-use super::{ATYP_NONE, PACKET_OVERHEAD, Packet};
+use super::{ATYP_NONE, Packet};
 use crate::tuic::types::{Failure, send_datagram};
 
 /// How long a partial packet waits for its next fragment (the reference's LRU age).
 const FRAGMENT_AGE_SECONDS: i64 = 10;
 
-/// `fragWriteNative`: splits the payload into datagrams of at most `frag_size` bytes.
-///
-/// The fragment count is truncated to a byte and fragment IDs wrap, as in the reference. Fragments
-/// after the first carry no address. Returns `None` for a zero fragment size, where the
-/// reference divides by zero.
+/// `fragWriteNative`: splits the payload into chunks of at most `frag_size` bytes.
+/// Returns `None` for a zero size or a count that cannot fit in `FRAG_TOTAL`.
 #[must_use]
 pub fn fragments(packet: &Packet, frag_size: usize) -> Option<Vec<Vec<u8>>> {
-    if frag_size == 0 {
-        return None;
-    }
-    let payload = &packet.data;
-    let mut fragment = packet.clone();
-    fragment.frag_total = payload.len().div_ceil(frag_size) as u8;
-    let mut datagrams = Vec::with_capacity(payload.len().div_ceil(frag_size));
-    for (index, chunk) in payload.chunks(frag_size).enumerate() {
-        fragment.frag_id = index as u8;
-        fragment.size = chunk.len() as u16;
-        fragment.data = chunk.to_vec();
-        datagrams.push(fragment.to_bytes());
-        fragment.address.kind = ATYP_NONE;
-    }
-    Some(datagrams)
+    Some(datagrams(packet, frag_size).ok()?.collect())
 }
 
-/// Both peers retry a rejected datagram using the QUIC path's current payload limit.
+// Validate the whole plan before encoding even the first fragment. A wrapped
+// count of zero or one would make the receiver deliver each chunk separately.
+fn datagrams(packet: &Packet, frag_size: usize) -> io::Result<impl Iterator<Item = Vec<u8>>> {
+    if frag_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TUIC fragment size must be positive",
+        ));
+    }
+    let count = packet.data.len().div_ceil(frag_size);
+    let total = u8::try_from(count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TUIC packet requires {count} fragments (maximum 255)"),
+        )
+    })?;
+    Ok((0..total)
+        .zip(packet.data.chunks(frag_size))
+        .map(move |(id, chunk)| {
+            let header = if id == 0 {
+                packet.header_len()
+            } else {
+                Packet::FIXED_HEADER + 1
+            };
+            let mut out = Vec::with_capacity(header + chunk.len());
+            packet.encode_fixed_header(&mut out, total, id, chunk.len() as u16);
+            if id == 0 {
+                packet.address.encode(&mut out);
+            } else {
+                out.push(ATYP_NONE);
+            }
+            out.extend_from_slice(chunk);
+            out
+        }))
+}
+
+/// Both peers retry a rejected first datagram using the QUIC path's current payload limit.
 pub(in crate::tuic) async fn send_native(
     connection: &Connection,
     packet: &Packet,
     limit: usize,
 ) -> Result<(), Failure> {
-    let result = if packet.data.len() > limit {
-        send_fragments(connection, packet, limit).await
+    let mut parts = if packet.data.len() > limit {
+        Some(datagrams(packet, limit).map_err(Failure::Other)?)
     } else {
-        send_datagram(connection, packet.to_bytes()).await
+        None
     };
-    match result {
+    let first = parts
+        .as_mut()
+        .and_then(Iterator::next)
+        .unwrap_or_else(|| packet.to_bytes());
+    match send_datagram(connection, first).await {
         Err(Failure::TooLarge) => {
-            let size = connection.max_datagram_size().unwrap_or_default();
-            send_fragments(connection, packet, size.saturating_sub(PACKET_OVERHEAD)).await
+            // Only the first fragment carries the address. Its encoded header
+            // bounds every fragment, including the two-byte payload size.
+            let path = connection.max_datagram_size().unwrap_or_default();
+            let size = limit.min(path.saturating_sub(packet.header_len()));
+            parts = Some(datagrams(packet, size).map_err(Failure::Other)?);
         }
-        result => result,
+        result => result?,
     }
-}
-
-async fn send_fragments(
-    connection: &Connection,
-    packet: &Packet,
-    frag_size: usize,
-) -> Result<(), Failure> {
-    let datagrams = fragments(packet, frag_size)
-        .ok_or_else(|| Failure::Other(io::Error::other("TUIC fragment size must be positive")))?;
-    for datagram in datagrams {
+    // Never restart with a different layout after a fragment has been accepted.
+    for datagram in parts.into_iter().flatten() {
         send_datagram(connection, datagram).await?;
     }
     Ok(())
