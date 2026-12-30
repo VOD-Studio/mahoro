@@ -107,7 +107,7 @@ fn fakeip_pool(
         Some(cache) if raw.profile.store_fake_ip => {
             FakeIpPool::persistent(cidr, cache.persistent_fakeip(ipv6))
         }
-        _ => FakeIpPool::new(cidr, 1000),
+        _ => FakeIpPool::new_randomized(cidr, 1000),
     };
     pool.map(|pool| Some(Arc::new(pool)))
         .map_err(|error| error.to_string())

@@ -439,6 +439,7 @@ struct MemoryPool {
     snapshot: ArcSwap<LeaseSnapshot>,
     miss_epoch: AtomicU64,
     has_unindexed: AtomicBool,
+    keep_cursor_on_flush: bool,
     state: Mutex<PoolState>,
 }
 
@@ -470,9 +471,12 @@ impl FakeIpPool {
         CidrBounds::parse(cidr).map(|_| ())
     }
 
-    /// Creates a new [`FakeIpPool`] for `cidr` with an optional maximum in-memory entry cap
-    /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
-    pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
+    fn with_memory_offset(
+        cidr: &str,
+        max_entries: usize,
+        offset: impl FnOnce(CidrBounds) -> u128,
+        keep_cursor_on_flush: bool,
+    ) -> Result<Self, FakeIpError> {
         let bounds = CidrBounds::parse(cidr)?;
         let cap = NonZeroUsize::new(max_entries)
             .unwrap_or(NonZeroUsize::new(1000).unwrap())
@@ -483,9 +487,31 @@ impl FakeIpPool {
                 snapshot: ArcSwap::from_pointee(LeaseSnapshot::empty()),
                 miss_epoch: AtomicU64::new(0),
                 has_unindexed: AtomicBool::new(false),
-                state: Mutex::new(PoolState::new(cap, bounds.first - 1)),
+                keep_cursor_on_flush,
+                state: Mutex::new(PoolState::new(cap, offset(bounds))),
             }),
         })
+    }
+
+    /// Creates a new [`FakeIpPool`] for `cidr` with an optional maximum in-memory entry cap
+    /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
+    pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
+        Self::with_memory_offset(cidr, max_entries, |bounds| bounds.first - 1, false)
+    }
+
+    /// Creates an ephemeral in-memory [`FakeIpPool`] starting from a random cursor inside the
+    /// allocatable range so restarts and flushes do not deterministically reassign low slots still
+    /// cached by OS or container clients.
+    pub fn new_randomized(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
+        Self::with_memory_offset(
+            cidr,
+            max_entries,
+            |bounds| {
+                let span = bounds.last - bounds.first;
+                (bounds.first - 1) + rand::random_range(0..span)
+            },
+            true,
+        )
     }
 
     /// Uses the daemon's durable store for this address family.
@@ -728,7 +754,9 @@ impl FakeIpPool {
         state.host_to_idx.clear();
         state.ip_to_idx.clear();
         state.cycle = false;
-        state.offset = self.bounds.first - 1;
+        if !mem.keep_cursor_on_flush {
+            state.offset = self.bounds.first - 1;
+        }
         state.unindexed_changes = 0;
         state.slow_hits = 0;
         mem.snapshot.store(Arc::new(LeaseSnapshot::empty()));
@@ -878,5 +906,50 @@ mod tests {
         pool.flush().unwrap();
         assert!(!pool.exist(expected[0].1));
         assert_eq!(pool.look_back(expected[0].1), None);
+    }
+
+    #[test]
+    fn randomized_pool_stays_in_bounds_wraps_and_advances_past_flushed_slots() {
+        // 小范围 /29（仅 3 个可分配槽位 .4..=.6）验证任意随机起点都能覆盖全槽且不分配网关/广播。
+        let small = FakeIpPool::new_randomized("198.18.0.1/29", 8).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..3 {
+            let ip = small.lookup(&format!("small{i}.test")).unwrap();
+            assert!(small.contains(ip));
+            assert_ne!(ip, small.gateway());
+            assert_ne!(ip, small.broadcast());
+            assert!(seen.insert(ip));
+        }
+        assert_eq!(seen.len(), 3);
+
+        // /16 多次重启不应固定从 198.18.0.4 起步，且 flush 后继续前进而不立即复用刚释放的槽位。
+        let first_ips: std::collections::HashSet<_> = (0..8)
+            .map(|_| {
+                let pool = FakeIpPool::new_randomized(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap();
+                let ip = pool.lookup("boot.test").unwrap();
+                assert!(pool.contains(ip) && ip != pool.gateway() && ip != pool.broadcast());
+                ip
+            })
+            .collect();
+        assert!(first_ips.len() > 1);
+
+        let pool = FakeIpPool::new_randomized(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap();
+        let before: std::collections::HashSet<_> = (0..16)
+            .map(|i| pool.lookup(&format!("before{i}.test")).unwrap())
+            .collect();
+        pool.flush().unwrap();
+        for ip in &before {
+            assert!(!pool.exist(*ip));
+            assert_eq!(pool.look_back(*ip), None);
+        }
+        for i in 0..16 {
+            let after = pool.lookup(&format!("after{i}.test")).unwrap();
+            assert!(!before.contains(&after), "flushed FakeIP {after} reused");
+        }
+
+        let pool6 = FakeIpPool::new_randomized(DEFAULT_FAKEIP_RANGE_V6, 16).unwrap();
+        let ip6 = pool6.lookup("v6.test").unwrap();
+        assert!(pool6.contains(ip6) && ip6 != pool6.gateway() && ip6 != pool6.broadcast());
+        assert_eq!(pool6.look_back(ip6).as_deref(), Some("v6.test"));
     }
 }
