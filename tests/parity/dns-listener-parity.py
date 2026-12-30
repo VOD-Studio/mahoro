@@ -201,6 +201,17 @@ dns:
                 else:
                     assert answers == expected, answers
 
+            # A null list clears the built-in exceptions. A nonpositive
+            # signed TTL must reach the wire as one second, not wrap around.
+            for ttl in (-1, 0):
+                legacy = fake.replace("fake-ip-ttl: 47", f"fake-ip-ttl: {ttl}")
+                legacy = legacy.replace("enable: true", "enable: yes") + "  fake-ip-filter: null\n"
+                assert request(ctl, "PUT", "/configs", {"payload": legacy})[0] == 204
+                query = question("dns.msftncsi.com")
+                _, answers, _ = decode(tcp_query(client, query), query)
+                assert len(answers) == 1 and answers[0][:3] == (1, 1, 1), answers
+                assert ipaddress.IPv4Address(answers[0][-1]) in ipaddress.ip_network("198.18.0.0/16")
+
             # Empty suppresses the default IPv4 range. Retain the IPv6 lease
             # and keep the old TCP stream attached to the new configuration.
             only_v6 = fake + '  fake-ip-range: ""\n'

@@ -145,6 +145,33 @@ rules: ["MATCH,Outer"]
         assert request("PUT", "/proxies/Defaulted", {"name": "local"})[0] == 204
         assert request("PUT", "/configs", {"payload": config})[0] == 204
         assert view("Defaulted")["now"] == "local"
+
+        flags = f"""
+mixed-port: {mixed}
+log-level: warning
+find-process-mode: off
+proxy-providers:
+  regions:
+    type: inline
+    filter: '(?I)^hk-'
+    exclude-filter: '(?iM-S:TEST)$'
+    payload:
+      - {{name: HK-node, type: direct}}
+      - {{name: hk-Node, type: direct}}
+      - {{name: HK-test, type: direct}}
+      - {{name: US-node, type: direct}}
+proxy-groups:
+  - name: Regional
+    type: select
+    use: [regions]
+    filter: '(?+IX-m: ^ hk - )(?-I:node)$'
+rules: ["MATCH,Regional"]
+"""
+        status, _, body = request("PUT", "/configs", {"payload": flags})
+        assert status == 204, (binary, status, body)
+        regions = request("GET", "/providers/proxies/regions")[2]
+        assert [p["name"] for p in regions["proxies"]] == ["HK-node", "hk-Node"], regions
+        assert view("Regional")["all"] == ["HK-node"]
     print(f"{binary}: weak group options, include ordering, metadata, reload errors and routing passed")
 
 

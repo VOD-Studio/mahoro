@@ -190,31 +190,40 @@ pub enum StringOrVec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawConfig {
-    #[serde(deserialize_with = "yaml_input::listener_port")]
+    #[serde(deserialize_with = "yaml_input::integer")]
     pub port: isize,
-    #[serde(deserialize_with = "yaml_input::listener_port")]
+    #[serde(deserialize_with = "yaml_input::integer")]
     pub socks_port: isize,
-    #[serde(deserialize_with = "yaml_input::listener_port")]
+    #[serde(deserialize_with = "yaml_input::integer")]
     pub redir_port: isize,
-    #[serde(deserialize_with = "yaml_input::listener_port")]
+    #[serde(deserialize_with = "yaml_input::integer")]
     pub tproxy_port: isize,
-    #[serde(deserialize_with = "yaml_input::listener_port")]
+    #[serde(deserialize_with = "yaml_input::integer")]
     pub mixed_port: isize,
     pub ss_config: String,
     pub vmess_config: String,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub inbound_tfo: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub inbound_mptcp: bool,
+    #[serde(deserialize_with = "null_default")]
     pub authentication: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub skip_auth_prefixes: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub lan_allowed_ips: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub lan_disallowed_ips: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub allow_lan: bool,
     pub bind_address: String,
     #[serde(deserialize_with = "null_default")]
     pub mode: TunnelMode,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub unified_delay: bool,
     #[serde(deserialize_with = "null_default")]
     pub log_level: LogLevel,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub ipv6: bool,
     pub external_controller: String,
     pub connection_notes: bool,
@@ -222,6 +231,7 @@ pub struct RawConfig {
     pub external_controller_pipe: String,
     pub external_controller_unix: String,
     pub external_controller_tls: String,
+    #[serde(deserialize_with = "null_default")]
     pub external_controller_cors: RawCors,
     pub external_ui: String,
     pub external_ui_url: String,
@@ -230,44 +240,65 @@ pub struct RawConfig {
     pub secret: String,
     pub interface_name: String,
     pub routing_mark: i32,
+    #[serde(deserialize_with = "null_default")]
     pub tunnels: Vec<RawTunnel>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub geo_auto_update: bool,
     pub geo_update_interval: i32,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub geodata_mode: bool,
     pub geodata_loader: String,
     pub geosite_matcher: String,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub tcp_concurrent: bool,
     pub logbook: crate::cache::logbook::Settings,
     #[serde(deserialize_with = "null_default")]
     pub find_process_mode: FindProcessMode,
     pub global_client_fingerprint: String,
     pub global_ua: String,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub etag_support: bool,
     pub keep_alive_idle: i32,
     pub keep_alive_interval: i32,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub disable_keep_alive: bool,
+    #[serde(deserialize_with = "null_default")]
     pub proxy_providers: IndexMap<String, IndexMap<String, DynValue>>,
+    #[serde(deserialize_with = "null_default")]
     pub rule_providers: IndexMap<String, IndexMap<String, DynValue>>,
+    #[serde(deserialize_with = "null_default")]
     pub proxies: Vec<IndexMap<String, DynValue>>,
+    #[serde(deserialize_with = "null_default")]
     pub proxy_groups: Vec<IndexMap<String, DynValue>>,
+    #[serde(deserialize_with = "null_default")]
     pub rules: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub sub_rules: IndexMap<String, Vec<String>>,
+    #[serde(deserialize_with = "null_default")]
     pub listeners: Vec<IndexMap<String, DynValue>>,
-    #[serde(deserialize_with = "deserialize_hosts")]
+    #[serde(deserialize_with = "null_default")]
     pub hosts: IndexMap<String, DynValue>,
     #[serde(deserialize_with = "null_default")]
     pub dns: RawDns,
+    #[serde(deserialize_with = "null_default")]
     pub ntp: RawNtp,
     #[serde(deserialize_with = "null_default")]
     pub tun: RawTun,
+    #[serde(deserialize_with = "null_default")]
     pub tuic_server: RawTuicServer,
+    #[serde(deserialize_with = "null_default")]
     pub iptables: RawIpTables,
+    #[serde(deserialize_with = "null_default")]
     pub experimental: RawExperimental,
     pub memory_watchdog: crate::pressure::Settings,
+    #[serde(deserialize_with = "null_default")]
     pub profile: RawProfile,
     pub traffic_ledger: crate::cache::ledger::Settings,
+    #[serde(deserialize_with = "null_default")]
     pub geox_url: RawGeoXUrl,
+    #[serde(deserialize_with = "null_default")]
     pub sniffer: RawSniffer,
+    #[serde(deserialize_with = "null_default")]
     pub tls: RawTls,
     #[serde(deserialize_with = "null_default")]
     pub mitm: RawMitm,
@@ -285,6 +316,7 @@ pub struct RawConfig {
     pub modules: Vec<RawModule>,
     #[serde(deserialize_with = "null_default")]
     pub connection_trace: RawConnectionTrace,
+    #[serde(deserialize_with = "null_default")]
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -483,6 +515,7 @@ pub enum RawTunnel {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct TunnelConfig {
+    #[serde(deserialize_with = "null_default")]
     pub network: Vec<String>,
     pub address: String,
     pub target: String,
@@ -545,7 +578,9 @@ pub fn split_tunnel_address(addr: &str) -> Option<(&str, &str)> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawCors {
+    #[serde(deserialize_with = "null_default")]
     pub allow_origins: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub allow_private_network: bool,
 }
 
@@ -564,28 +599,43 @@ pub use crate::dns_config::response::RawDnsResponseRule;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawDns {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub prefer_h3: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub ipv6: bool,
     pub ipv6_timeout: u32,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub use_hosts: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub use_system_hosts: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub respect_rules: bool,
+    #[serde(deserialize_with = "null_default")]
     pub nameserver: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub fallback: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub fallback_filter: RawFallbackFilter,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub fallback_lazy_query: bool,
+    #[serde(deserialize_with = "null_default")]
     pub listen: String,
     pub listen_routing_mark: i32,
     #[serde(deserialize_with = "yaml_input::enhanced_mode")]
     pub enhanced_mode: DnsMode,
     pub fake_ip_range: String,
     pub fake_ip_range6: String,
+    #[serde(deserialize_with = "null_default")]
     pub fake_ip_filter: Vec<String>,
     #[serde(deserialize_with = "yaml_input::fake_ip_filter_mode")]
     pub fake_ip_filter_mode: String,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub fake_ip_disable_mapping: bool,
+    #[serde(deserialize_with = "yaml_input::fake_ip_ttl")]
     pub fake_ip_ttl: u32,
+    #[serde(deserialize_with = "null_default")]
     pub default_nameserver: Vec<String>,
     pub cache_algorithm: String,
     pub cache_max_size: usize,
@@ -594,18 +644,14 @@ pub struct RawDns {
     /// Mahoro-only ordered response decisions for DNS clients.
     #[serde(deserialize_with = "crate::dns_config::response::deserialize")]
     pub response_rules: Vec<RawDnsResponseRule>,
+    #[serde(deserialize_with = "null_default")]
     pub proxy_server_nameserver: Vec<String>,
     #[serde(deserialize_with = "deserialize_dns_policy")]
     pub proxy_server_nameserver_policy: IndexMap<String, StringOrVec>,
+    #[serde(deserialize_with = "null_default")]
     pub direct_nameserver: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub direct_nameserver_follow_policy: bool,
-}
-
-fn deserialize_hosts<'de, D>(deserializer: D) -> Result<IndexMap<String, DynValue>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 fn deserialize_dns_policy<'de, D>(
@@ -728,10 +774,14 @@ impl Default for RawDns {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawFallbackFilter {
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub geoip: bool,
     pub geoip_code: String,
+    #[serde(deserialize_with = "null_default")]
     pub ipcidr: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub domain: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub geosite: Vec<String>,
 }
 
@@ -751,11 +801,13 @@ impl Default for RawFallbackFilter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawNtp {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
     pub server: String,
     pub port: i64,
     pub interval: i64,
     pub dialer_proxy: String,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub write_to_system: bool,
 }
 
@@ -772,6 +824,8 @@ impl Default for RawNtp {
     }
 }
 
+// yaml.v3 clears an explicit null collection, even when omitting the key
+// would retain a prepopulated list such as dns.fake-ip-filter.
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -784,7 +838,9 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawTuicServer {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
+    #[serde(deserialize_with = "null_default")]
     pub listen: String,
     #[serde(deserialize_with = "null_default")]
     pub token: Vec<String>,
@@ -942,9 +998,12 @@ impl RawTuicServer {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawIpTables {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
     pub inbound_interface: String,
+    #[serde(deserialize_with = "null_default")]
     pub bypass: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub dns_redirect: bool,
 }
 
@@ -963,9 +1022,13 @@ impl Default for RawIpTables {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawExperimental {
+    #[serde(deserialize_with = "null_default")]
     pub fingerprints: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub quic_go_disable_gso: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub quic_go_disable_ecn: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub dialer_ip4p_convert: bool,
 }
 
@@ -984,7 +1047,9 @@ impl Default for RawExperimental {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawProfile {
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub store_selected: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub store_fake_ip: bool,
 }
 
@@ -1027,16 +1092,27 @@ impl Default for RawGeoXUrl {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawSniffer {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub override_destination: bool,
+    #[serde(deserialize_with = "null_default")]
     pub sniffing: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub force_domain: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub skip_src_address: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub skip_dst_address: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub skip_domain: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub port_whitelist: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub force_dns_mapping: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub parse_pure_ip: bool,
+    #[serde(deserialize_with = "null_default")]
     pub sniff: IndexMap<String, RawSniffingConfig>,
 }
 
@@ -1062,7 +1138,9 @@ impl Default for RawSniffer {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawSniffingConfig {
+    #[serde(deserialize_with = "null_default")]
     pub ports: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::optional_bool")]
     pub override_destination: Option<bool>,
 }
 
@@ -1075,7 +1153,11 @@ pub struct RawTls {
     pub client_auth_type: String,
     pub client_auth_cert: String,
     pub ech_key: String,
-    #[serde(rename = "custom-certifactes", alias = "custom-certificates")]
+    #[serde(
+        rename = "custom-certifactes",
+        alias = "custom-certificates",
+        deserialize_with = "null_default"
+    )]
     pub custom_certificates: Vec<String>,
 }
 
@@ -1083,6 +1165,7 @@ pub struct RawTls {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawClashForAndroid {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub append_system_dns: bool,
 }
 

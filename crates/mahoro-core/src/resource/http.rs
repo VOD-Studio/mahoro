@@ -1,10 +1,11 @@
 //! HTTP retrieval for providers and geodata files.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -67,6 +68,7 @@ impl From<&RawConfig> for HttpSettings {
 pub(crate) struct HttpResource {
     request: HttpRequest,
     source_url: String,
+    target: OnceLock<Result<Url, String>>,
     #[cfg(feature = "embed")]
     provider_name: String,
     pub(crate) file: ResourceFile,
@@ -75,7 +77,6 @@ pub(crate) struct HttpResource {
 }
 
 struct HttpRequest {
-    url: Url,
     proxy: String,
     headers: HeaderMap,
     limit: Option<u64>,
@@ -174,8 +175,8 @@ impl HttpResource {
             return Err("geodata URL must use http or https".to_owned());
         }
         Ok(Self {
+            target: OnceLock::from(Ok(url)),
             request: HttpRequest {
-                url,
                 proxy: String::new(),
                 headers: HeaderMap::new(),
                 #[cfg(feature = "embed")]
@@ -212,10 +213,6 @@ impl HttpResource {
                 .map_err(|error| error.to_string())
         };
         let source_url = get("url")?;
-        let url = Url::parse(&source_url).map_err(|error| error.to_string())?;
-        if !supported(&url) {
-            return Err("provider URL must use http or https".to_owned());
-        }
         let path = get("path")?;
         let path = if path.is_empty() {
             let key = hex::encode(Md5::digest(source_url.as_bytes()));
@@ -259,8 +256,8 @@ impl HttpResource {
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
         Ok(Self {
+            target: OnceLock::new(),
             request: HttpRequest {
-                url,
                 proxy: get("proxy")?,
                 headers: header,
                 limit: u64::try_from(limit).ok().filter(|&limit| limit != 0),
@@ -414,6 +411,13 @@ impl HttpResource {
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
     ) -> Result<Option<Prepared<T>>, RefreshError> {
+        // Mihomo can serve a cached file or fallback payload without a usable
+        // provider URL. Only a download needs a target, before any I/O or permit.
+        let target = self
+            .target
+            .get_or_init(|| provider_url(&self.source_url))
+            .as_ref()
+            .map_err(|error| RefreshError::Download(error.clone()))?;
         let cache = tunnel
             .and_then(|tunnel| tunnel.cache())
             .filter(|_| settings.use_etag);
@@ -452,6 +456,7 @@ impl HttpResource {
         let output = tokio::time::timeout(
             timeout,
             self.request.fetch(
+                target,
                 tunnel,
                 &settings.agent,
                 &settings.tls_certificates,
@@ -532,7 +537,6 @@ pub(crate) async fn download_for_updater(
         ));
     }
     let request = HttpRequest {
-        url,
         proxy: String::new(),
         headers: HeaderMap::new(),
         limit: None,
@@ -541,6 +545,7 @@ pub(crate) async fn download_for_updater(
     let result = tokio::time::timeout(
         GEODATA_TIMEOUT,
         request.fetch(
+            &url,
             Some(tunnel),
             &settings.agent,
             &settings.tls_certificates,
@@ -617,7 +622,6 @@ impl MitmAssetLoader<'_> {
 
         // 多读一个字节，区分恰好达到上限与被截断的正文（包括 gzip 解压后）。
         let request = HttpRequest {
-            url,
             proxy: String::new(),
             headers: HeaderMap::new(),
             limit: Some(max_bytes.saturating_add(1)),
@@ -626,6 +630,7 @@ impl MitmAssetLoader<'_> {
         let fetched = tokio::time::timeout_at(
             deadline,
             request.fetch(
+                &url,
                 Some(self.tunnel),
                 &self.raw.global_ua,
                 &self.raw.tls.custom_certificates,
@@ -782,7 +787,6 @@ pub(crate) async fn download_core_release_file(
         return Err("core update URL must use http or https".to_owned());
     }
     let request = HttpRequest {
-        url,
         proxy: String::new(),
         headers: HeaderMap::new(),
         limit: Some(limit),
@@ -790,7 +794,7 @@ pub(crate) async fn download_core_release_file(
     };
     let result = tokio::time::timeout(
         timeout,
-        request.fetch(Some(tunnel), agent, &[], None, &|_| {}),
+        request.fetch(&url, Some(tunnel), agent, &[], None, &|_| {}),
     )
     .await
     .map_err(|_| "context deadline exceeded".to_owned())??;
@@ -803,6 +807,7 @@ pub(crate) async fn download_core_release_file(
 impl HttpRequest {
     async fn fetch(
         &self,
+        initial: &Url,
         tunnel: Option<&Arc<Tunnel>>,
         agent: &str,
         certificates: &[String],
@@ -813,7 +818,7 @@ impl HttpRequest {
             .acquire()
             .await
             .map_err(|error| error.to_string())?;
-        let mut url = self.url.clone();
+        let mut url = Cow::Borrowed(initial);
         let mut headers = self.headers.clone();
         let user_agent = headers.remove(header::USER_AGENT);
         if let Some(agent) = user_agent.filter(|value| !value.is_empty()) {
@@ -877,12 +882,12 @@ impl HttpRequest {
                     return Err("provider redirect must use http or https".to_owned());
                 }
                 if self.kind == RequestKind::CoreUpdate
-                    && self.url.scheme() == "https"
+                    && initial.scheme() == "https"
                     && next.scheme() != "https"
                 {
                     return Err("core update redirect must use HTTPS".to_owned());
                 }
-                if !redirect_can_forward_credentials(&self.url, &next) {
+                if !redirect_can_forward_credentials(initial, &next) {
                     for name in [
                         header::AUTHORIZATION,
                         header::WWW_AUTHENTICATE,
@@ -904,7 +909,7 @@ impl HttpRequest {
                 {
                     idle.insert(url.origin(), connection);
                 }
-                url = next;
+                url = Cow::Owned(next);
                 continue;
             }
             on_response(response.headers());
@@ -1126,6 +1131,22 @@ fn ensure_download_limit(bytes: &[u8], limit: Option<u64>) -> Result<(), String>
     Ok(())
 }
 
+fn provider_url(source: &str) -> Result<Url, String> {
+    let url = Url::parse(source).map_err(|error| match error {
+        url::ParseError::RelativeUrlWithoutBase => "unsupported protocol scheme \"\"".to_owned(),
+        error => format!("invalid provider URL: {error}"),
+    })?;
+    // The WHATWG parser repairs `http:rules.yaml` into a request to a host.
+    // Mihomo requires an actual HTTP authority; never dial a repaired target.
+    let authority = source.split_once("://").is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case(url.scheme()) && !rest.starts_with(['/', '\\'])
+    });
+    if !supported(&url) || !authority {
+        return Err("provider URL must use http or https with a host".to_owned());
+    }
+    Ok(url)
+}
+
 fn supported(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.has_host()
 }
@@ -1332,6 +1353,100 @@ mod tests {
             let invalid =
                 download_body(body(b"bad gzip", chunked).await, true, None, false, 64).await;
             assert!(invalid.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_provider_urls_keep_cached_and_fallback_data_after_refresh() {
+        use crate::config::parse_and_validate_at;
+        use crate::stats::ConnectionManager;
+        use mahoro_rules::geodata::router::DomainMatcher;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // Omitted and explicitly empty URLs share Mihomo's default cache key.
+        let empty = "d41d8cd98f00b204e9800998ecf8427e";
+        std::fs::create_dir(home.join("proxies")).unwrap();
+        std::fs::create_dir(home.join("rules")).unwrap();
+        std::fs::write(
+            home.join("proxies").join(empty),
+            "proxies:\n  - {type: direct, name: cached}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("rules").join(empty),
+            "payload:\n  - cached.test\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("rules.yaml"), "payload:\n  - other.test\n").unwrap();
+        let config = parse_and_validate_at(
+            br#"
+proxy-providers:
+  local: {type: http, url: ''}
+  standby: {type: http, url: nodes.yaml, payload: [{type: direct, name: fallback}]}
+rule-providers:
+  local: {type: http, behavior: domain}
+  standby: {type: http, behavior: domain, url: rules.yaml, payload: [fallback.test]}
+"#,
+            home,
+        )
+        .unwrap();
+        let tunnel =
+            Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), home)
+                .unwrap();
+        tunnel.initialize_providers().await;
+        for (name, node, domain) in [
+            ("local", "cached", "cached.test"),
+            ("standby", "fallback", "fallback.test"),
+        ] {
+            let proxies = &tunnel.proxy_providers()[name];
+            let rules = &tunnel.rule_providers()[name];
+            let proxy_stamp = proxies.snapshot().updated_at;
+            let rule_stamp = rules.info().updated_at;
+            for error in [
+                tunnel.refresh_proxy_provider(proxies).await.unwrap_err(),
+                tunnel.refresh_rule_provider(rules).await.unwrap_err(),
+            ] {
+                assert!(error.contains("unsupported protocol scheme"), "{error}");
+            }
+            assert_eq!(proxies.snapshot().proxies[0].name(), node);
+            assert!(rules.apply_domain(domain));
+            assert!(!rules.apply_domain("other.test"));
+            assert_eq!(proxies.snapshot().updated_at, proxy_stamp);
+            assert_eq!(rules.info().updated_at, rule_stamp);
+        }
+        tunnel.stop_provider_updates();
+    }
+
+    #[test]
+    fn provider_urls_require_an_explicit_http_authority() {
+        for source in ["http:rules.yaml", "https:/rules.yaml", "http:///rules.yaml"] {
+            assert!(provider_url(source).is_err(), "{source}");
+        }
+        let url = provider_url("HTTPS://localhost:8443/rules.yaml").unwrap();
+        assert_eq!(url.as_str(), "https://localhost:8443/rules.yaml");
+    }
+
+    #[tokio::test]
+    async fn provider_url_errors_do_not_relax_path_header_or_geodata_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let provider = |fields| {
+            let fields = serde_json::from_value(fields).unwrap();
+            HttpResource::from_config(&StructureDecoder::new_weak(&fields), home, "rules", "test")
+        };
+        let unsafe_path = provider(serde_json::json!({"url": "", "path": "../escape"}));
+        assert!(matches!(unsafe_path, Err(error) if error.contains("SAFE_PATHS")));
+        let header = provider(serde_json::json!({"url": "rules.yaml", "header": []}));
+        assert!(matches!(header, Err(error) if error.contains("header")));
+        let settings = HttpSettings::default();
+        for url in ["file:///rules.yaml", "http://"] {
+            let resource = provider(serde_json::json!({"url": url})).unwrap();
+            assert!(HttpResource::for_geodata(url, resource.file.clone()).is_err());
+            let result = resource
+                .refresh(None, &settings, None, |_| Ok(()), |_| {})
+                .await;
+            assert!(matches!(result, Err(error) if error.contains("provider URL")));
         }
     }
 

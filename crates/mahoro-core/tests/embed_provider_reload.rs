@@ -1,9 +1,12 @@
 #![cfg(feature = "embed")]
 
 use std::fs;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hickory_proto::op::{Message, OpCode};
+use hickory_proto::rr::{Record, RecordType};
 use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_core::config::parse_and_validate_at;
 use mahoro_core::stats::ConnectionManager;
@@ -105,9 +108,11 @@ async fn only_changed_dns_dependencies_invalidate_answers() {
         let addr = dns.local_addr().unwrap();
         let yaml = format!(
             "find-process-mode: 'off'
+ipv6: true
 dns:
   enable: true
   ipv6: false
+  use-system-hosts: false
   nameserver: ['{addr}']
   nameserver-policy: {{'rule-set:policy': '{addr}'}}
 rule-providers:
@@ -123,33 +128,55 @@ rules: ['MATCH,DIRECT']"
             Tunnel::from_validated_config_at(&profile, None, ConnectionManager::new(), home)
                 .unwrap();
         tunnel.initialize_providers().await;
+        // Internal lookups follow global ipv6, not the DNS listener's AAAA policy.
+        // Each cache miss asks both questions, in either order.
+        let addresses = |last: u8| {
+            [
+                IpAddr::from([192, 0, 2, last]),
+                IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)]),
+            ]
+        };
         let server = tokio::spawn(async move {
             let mut bytes = [0; 1024];
-            for answer in [1, 2] {
-                let (_, peer) = dns.recv_from(&mut bytes).await.unwrap();
-                let end = 12 + bytes[12..].iter().position(|&b| b == 0).unwrap() + 5;
-                bytes[2..12].copy_from_slice(&[129, 128, 0, 1, 0, 1, 0, 0, 0, 0]);
-                bytes[end..end + 16]
-                    .copy_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, answer]);
-                dns.send_to(&bytes[..end + 16], peer).await.unwrap();
+            for [v4, v6] in [addresses(1), addresses(2)] {
+                for _ in 0..2 {
+                    let (len, peer) = dns.recv_from(&mut bytes).await.unwrap();
+                    let request = Message::from_vec(&bytes[..len]).unwrap();
+                    let question = &request.queries[0];
+                    let ip = match question.query_type() {
+                        RecordType::A => v4,
+                        RecordType::AAAA => v6,
+                        kind => panic!("unexpected question: {kind}"),
+                    };
+                    let mut reply = Message::response(request.metadata.id, OpCode::Query);
+                    reply.add_query(question.clone());
+                    reply.add_answer(Record::from_rdata(question.name().clone(), 60, ip.into()));
+                    dns.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+                }
             }
         });
         let resolve = || tunnel.resolver().resolve_real_ip("one.test");
-        let first = resolve().await.unwrap().ips;
+        let first = resolve().await.unwrap();
+        assert!(!first.from_cache);
+        assert_eq!(first.ips, addresses(1));
         assert!(
             tunnel.rule_providers()["unrelated"]
                 .replace_from_bytes(b"+.two.test\n".to_vec())
                 .await
                 .unwrap()
         );
-        assert_eq!(resolve().await.unwrap().ips, first);
+        let cached = resolve().await.unwrap();
+        assert!(cached.from_cache);
+        assert_eq!(cached.ips, first.ips);
         assert!(
             tunnel.rule_providers()["policy"]
                 .replace_from_bytes(b"+.two.test\n".to_vec())
                 .await
                 .unwrap()
         );
-        assert_ne!(resolve().await.unwrap().ips, first);
+        let refreshed = resolve().await.unwrap();
+        assert!(!refreshed.from_cache);
+        assert_eq!(refreshed.ips, addresses(2));
         server.await.unwrap();
         tunnel.shutdown_providers().await;
     })

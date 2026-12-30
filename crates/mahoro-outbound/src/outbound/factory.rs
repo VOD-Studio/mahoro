@@ -7,6 +7,7 @@ use std::sync::Arc;
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
+use mahoro_common::structure::fields::decode_flag;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::socks5::Socks5User;
 
@@ -466,7 +467,7 @@ fn parse_base_proxy(
             .then_some(0)
         })
         .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
-    let udp = get_bool(map, "udp", false);
+    let udp = || decode_flag(&decoder, "udp", false);
 
     if matches!(
         proxy_type.as_str(),
@@ -514,19 +515,35 @@ fn parse_base_proxy(
                     password: get_str(map, "password").unwrap_or_default(),
                 });
             let tls = get_bool(map, "tls", false).then(|| plain_tls_opts(map, &server));
-            Arc::new(Socks5Adapter::new(name, server, port, user, tls, udp))
+            Arc::new(Socks5Adapter::new(name, server, port, user, tls, udp()?))
         }
         "ssr" => Arc::new(ShadowsocksAdapter::new_ssr(name, server, port, &decoder)?),
         "ss" => Arc::new(ShadowsocksAdapter::from_ss_config(
-            name, server, port, udp, map, &decoder, home,
+            name,
+            server,
+            port,
+            udp()?,
+            map,
+            &decoder,
+            home,
         )?),
         "trojan" => Arc::new(TrojanAdapter::from_config(
-            name, server, port, udp, map, home,
+            name,
+            server,
+            port,
+            udp()?,
+            map,
+            home,
         )?),
         "vless" => Arc::new(VlessAdapter::from_config(
-            name, server, port, udp, map, home,
+            name,
+            server,
+            port,
+            udp()?,
+            map,
+            home,
         )?),
-        "vmess" => VmessAdapter::from_config(name, server, port, udp, map, home)?,
+        "vmess" => VmessAdapter::from_config(name, server, port, udp()?, map, home)?,
         #[cfg(feature = "proto-ssh")]
         "ssh" => Arc::new(ssh::Ssh::from_config(
             name,

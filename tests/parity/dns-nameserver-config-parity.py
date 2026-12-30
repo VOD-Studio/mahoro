@@ -23,6 +23,8 @@ def exercise(binary):
     with daemon(binary, valid, ctl, mixed) as home:
         for config, diagnostic in (
             (enabled + "  nameserver: []\n" + bootstrap, "if DNS configuration is turned on, NameServer cannot be empty"),
+            (enabled + "  nameserver: ~\n" + bootstrap, "if DNS configuration is turned on, NameServer cannot be empty"),
+            (disabled + primary + "  default-nameserver: null\n", "default nameserver should have at least one nameserver"),
             (enabled + primary + "  default-nameserver: []\n", "default nameserver should have at least one nameserver"),
             (disabled + primary + "  default-nameserver: []\n", "default nameserver should have at least one nameserver"),
             (enabled + primary + "  default-nameserver: [tcp://example.invalid:53]\n", "default nameserver should be pure IP"),

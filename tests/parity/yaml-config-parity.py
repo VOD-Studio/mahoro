@@ -16,6 +16,20 @@ daemon, free_ports, request = (controller[name] for name in ("daemon", "free_por
 CASES = (
     ("empty", b"", False),
     ("null", b"null\n", True),
+    ("empty-sections", b"proxies:\nproxy-groups: ~\nrules:\nproxy-providers: null\nrule-providers:\n"
+                       b"sub-rules:\nlisteners:\nprofile:\nsniffer:\n", True),
+    ("provider-only", b"proxies:\n  # no static proxies\nproxy-providers:\n"
+                      b"  local: {type: inline, payload: [{type: direct, name: NO}]}\n"
+                      b"proxy-groups: [{name: pick, type: select, use: [local]}]\nrules: ['MATCH,pick']\n", True),
+    ("nested-null", b"dns: {listen: ~, fallback: null, fake-ip-filter: null, fallback-filter: {domain: ~}}\n"
+                    b"sniffer: {skip-domain: null, sniff: ~}\n", True),
+    ("wrong-collection", b"proxies: {}\n", False),
+    ("quoted-null", b"dns: {fallback: 'null'}\n", False),
+    ("legacy-flags", b"ipv6: yes\ndns: {enable: On, use-hosts: 'OFF'}\n"
+                     b"sniffer: {enable: off}\ntun: {auto-route: Y, enable: n}\n", True),
+    ("non-boolean", b"ipv6: yEs\n", False),
+    ("quoted-boolean", b"dns: {use-hosts: 'true'}\n", False),
+    ("quoted-ttl", b"dns: {fake-ip-ttl: '-1'}\n", False),
     ("first-null", b"null\n---\nmixed-port: [\n", True),
     ("first-empty", b"---\n---\nmixed-port: [\n", True),
     ("valid-first", b"mixed-port: 0\n---\nmixed-port: [\n", True),

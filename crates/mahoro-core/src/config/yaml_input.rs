@@ -1,12 +1,62 @@
 //! YAML-only conversions for configuration fields with custom text unmarshaling.
 
 mod fields;
-mod port;
+mod integer;
 
-pub(super) use port::listener_port;
+pub(super) use integer::integer;
 
 use mahoro_common::{constant::DnsMode, yaml};
 use serde::{Deserialize, Deserializer, de};
+
+// yaml.v3 only coerces these strings when the destination has type bool.
+// In particular, a proxy called NO must keep its name.
+fn legacy_bool(value: &str) -> Option<bool> {
+    match value {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
+        "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn optional_bool<'de, D: Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    struct Flag;
+
+    impl de::Visitor<'_> for Flag {
+        type Value = Option<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a boolean")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            legacy_bool(value)
+                .map(Some)
+                .ok_or_else(|| E::invalid_type(de::Unexpected::Str(value), &self))
+        }
+    }
+
+    input.deserialize_any(Flag)
+}
+
+// Null leaves a prepopulated Go scalar unchanged, unlike a slice or map.
+pub(super) fn bool_or<'de, const DEFAULT: bool, D: Deserializer<'de>>(
+    input: D,
+) -> Result<bool, D::Error> {
+    Ok(optional_bool(input)?.unwrap_or(DEFAULT))
+}
+
+pub(super) fn fake_ip_ttl<'de, D: Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    // The enhancer applies the lower bound before the DNS wire conversion.
+    Ok(integer(input)?.max(1) as u32)
+}
 
 pub(super) fn enhanced_mode<'de, D: Deserializer<'de>>(input: D) -> Result<DnsMode, D::Error> {
     // Connection metadata can also represent DNSHosts. The configuration
@@ -251,6 +301,71 @@ mod tests {
                 "yaml: unmarshal errors:\n  line 3: mapping key \"port\" already defined at line 2"
             )
         );
+    }
+
+    #[test]
+    fn explicit_null_clears_lists_without_resetting_sibling_fields() {
+        let raw = unmarshal_raw_config(
+            br#"
+proxies:
+  # all nodes come from the provider
+proxy-providers:
+  local: {type: inline, payload: [{type: direct, name: node}]}
+proxy-groups: [{name: pick, type: select, use: [local]}]
+rules: ['MATCH,pick']
+listeners: ~
+sub-rules: null
+dns: {listen: null, fallback: ~, fake-ip-filter: null, fallback-filter: {domain: null}}
+sniffer: {skip-domain: null, force-domain: [example.test], sniff: {TLS: {ports: null}}}
+"#,
+        )
+        .unwrap();
+        assert!(raw.proxies.is_empty());
+        assert!(raw.proxy_providers.contains_key("local"));
+        assert_eq!(raw.rules, ["MATCH,pick"]);
+        assert!(raw.dns.listen.is_empty());
+        assert!(raw.dns.fake_ip_filter.is_empty());
+        assert_eq!(raw.dns.nameserver, RawConfig::default().dns.nameserver);
+        assert!(raw.sniffer.skip_domain.is_empty());
+        assert_eq!(raw.sniffer.force_domain, ["example.test"]);
+        assert!(raw.sniffer.sniff["TLS"].ports.is_empty());
+    }
+
+    #[test]
+    fn legacy_flags_only_coerce_typed_fields_and_keep_null_inheritance() {
+        use mahoro_common::structure::DynValue;
+
+        let raw = unmarshal_raw_config(
+            br#"
+ipv6: &disabled NO
+proxies: [{name: *disabled, type: direct}]
+dns: {enable: 'yes', use-hosts: Off, use-system-hosts: null}
+tun: {auto-route: n, auto-detect-interface: null}
+sniffer:
+  enable: on
+  parse-pure-ip: ~
+  sniff:
+    HTTP: {override-destination: OFF}
+    TLS: {override-destination: null}
+"#,
+        )
+        .unwrap();
+        assert!(!raw.ipv6);
+        assert!(matches!(&raw.proxies[0]["name"], DynValue::String(name) if name == "NO"));
+        assert!(raw.dns.enable && !raw.dns.use_hosts && raw.dns.use_system_hosts);
+        assert!(!raw.tun.auto_route && raw.tun.auto_detect_interface);
+        assert!(raw.sniffer.enable && raw.sniffer.parse_pure_ip);
+        assert_eq!(raw.sniffer.sniff["HTTP"].override_destination, Some(false));
+        assert_eq!(raw.sniffer.sniff["TLS"].override_destination, None);
+    }
+
+    #[test]
+    fn fake_ip_ttl_uses_signed_input_and_a_one_second_floor() {
+        for (text, expected) in [("-1", 1), ("0", 1), ("~", 1), ("42.9", 42), ("0x10", 16)] {
+            let yaml = format!("dns: {{fake-ip-ttl: {text}}}");
+            let raw = unmarshal_raw_config(yaml.as_bytes()).unwrap();
+            assert_eq!(raw.dns.fake_ip_ttl, expected, "{text}");
+        }
     }
 
     #[test]
