@@ -12,7 +12,6 @@ pub mod session;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,7 +30,9 @@ pub use mux::{
 pub use probe::{
     FallbackTarget, ProbeStream, fallback_address, fallback_http_handler, is_http, parse_fallback,
 };
-pub use quic::{QuicAccepted, QuicClientConn, QuicDatagrams, QuicStreamConn, serve_udp};
+pub use quic::{
+    QuicAccepted, QuicClientConn, QuicDatagrams, QuicStreamConn, UdpCarrier, serve_udp,
+};
 pub use session::{MAX_PACKET, Packets, Uid};
 
 /// Boxed async dialer returning a stream for a new Sudoku v2 TCP or `httpht` session.
@@ -39,8 +40,8 @@ pub type StreamDialFuture =
     Pin<Box<dyn Future<Output = io::Result<Box<dyn TransportStream>>> + Send>>;
 pub type StreamDialFn = Arc<dyn Fn() -> StreamDialFuture + Send + Sync>;
 
-/// Boxed async dialer returning `(udp_socket, server_addr)` for native UDP.
-pub type UdpDialFuture = Pin<Box<dyn Future<Output = io::Result<(UdpSocket, SocketAddr)>> + Send>>;
+/// Boxed async dialer returning a direct or routed carrier for native UDP.
+pub type UdpDialFuture = Pin<Box<dyn Future<Output = io::Result<UdpCarrier>> + Send>>;
 pub type UdpDialFn = Arc<dyn Fn() -> UdpDialFuture + Send + Sync>;
 
 /// A UDP association over either `tsumux` (UDP-over-TCP) or native UDP (QUIC).
@@ -100,11 +101,11 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(hs: session::Client, conns: usize) -> Self {
+    pub fn new(hs: impl Into<Arc<session::Client>>, conns: usize) -> Self {
         let count = conns.max(1);
         let slots = (0..count).map(|_| AsyncMutex::new(None)).collect();
         Self {
-            hs: Arc::new(hs),
+            hs: hs.into(),
             slots,
             next: AtomicUsize::new(0),
             quic: AsyncMutex::new(None),
@@ -193,8 +194,7 @@ impl Client {
         if let Some(existing) = slot.as_ref().filter(|qc| qc.is_alive()) {
             return Ok(existing.clone());
         }
-        let (udp, server) = dial_udp().await?;
-        let qc = QuicClientConn::dial(&self.hs, udp, server).await?;
+        let qc = QuicClientConn::dial(&self.hs, dial_udp().await?).await?;
         *slot = Some(qc.clone());
         Ok(qc)
     }

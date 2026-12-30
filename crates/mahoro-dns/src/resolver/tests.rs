@@ -1,3 +1,5 @@
+mod dual_stack;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow::Continue;

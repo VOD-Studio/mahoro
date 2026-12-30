@@ -21,7 +21,7 @@ use mahoro_net::dialer::DialOptions;
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket, scoped_socket_address};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::TlsClientOptions;
-use rand::seq::{IndexedRandom, IteratorRandom};
+use rand::seq::IteratorRandom;
 
 #[cfg(feature = "embed")]
 use super::observation::{self, QueryTrace};
@@ -91,6 +91,7 @@ pub(super) fn current_query_initiator(default: QueryInitiator) -> QueryInitiator
 #[derive(Default)]
 pub(super) struct Exchange {
     pub(super) cached: bool,
+    pub(super) speculative: bool,
     pub(super) trace_enabled: bool,
     pub(super) trace_upstream: Option<String>,
     #[cfg(feature = "embed")]
@@ -244,6 +245,7 @@ pub(crate) fn lowercase(domain: &str) -> Cow<'_, str> {
 
 /// Default per-upstream DNS query timeout.
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_IPV6_TIMEOUT: Duration = Duration::from_millis(100);
 /// Minimum cached TTL (seconds) for positive answers.
 pub(super) const MIN_CACHE_TTL_SECS: u32 = 1;
 /// Maximum cached TTL (seconds) to cap pathological upstream TTLs.
@@ -497,12 +499,6 @@ pub struct ResolveResult {
 }
 
 impl ResolveResult {
-    /// Selects one address without imposing an address-family preference.
-    #[must_use]
-    pub fn choose_any_ip(&self) -> Option<IpAddr> {
-        self.ips.choose(&mut rand::rng()).map(IpAddr::to_canonical)
-    }
-
     /// Selects one address at random in the preferred family, falling back to the other family.
     #[must_use]
     pub fn choose_ip(&self, preferred: IpFamily) -> Option<IpAddr> {
@@ -556,7 +552,12 @@ pub enum CacheAlgorithm {
 #[derive(Debug)]
 pub struct ResolverConfig {
     pub mode: DnsMode,
+    /// Global permission to resolve IPv6 application and proxy destinations.
     pub ipv6: bool,
+    /// Additional client-facing AAAA policy; never constrains internal lookups.
+    pub client_ipv6: bool,
+    /// Grace period for a late AAAA answer after the A lookup completes.
+    pub ipv6_timeout: Duration,
     /// Global IPv6 setting for locating upstream servers.
     pub bootstrap_ipv6: bool,
     pub prefer_h3: bool,
@@ -584,6 +585,8 @@ impl Default for ResolverConfig {
         Self {
             mode: DnsMode::Normal,
             ipv6: false,
+            client_ipv6: true,
+            ipv6_timeout: DEFAULT_IPV6_TIMEOUT,
             bootstrap_ipv6: false,
             prefer_h3: false,
             tcp_concurrent: false,

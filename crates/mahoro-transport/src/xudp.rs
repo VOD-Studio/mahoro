@@ -152,11 +152,11 @@ fn decode_source(header: &[u8], initial: SocketAddr) -> io::Result<SocketAddr> {
     let ip: IpAddr = match fixed[3] {
         1 => Ipv4Addr::from(*address.first_chunk::<4>().ok_or_else(malformed)?).into(),
         3 => Ipv6Addr::from(*address.first_chunk::<16>().ok_or_else(malformed)?).into(),
-        2 if address
-            .first()
-            .is_some_and(|&len| address.len() > usize::from(len)) =>
-        {
-            return Ok(initial);
+        2 => {
+            let (&len, rest) = address.split_first().ok_or_else(malformed)?;
+            let bytes = rest.get(..usize::from(len)).ok_or_else(malformed)?;
+            let host = std::str::from_utf8(bytes).map_err(|_| malformed())?;
+            return crate::socks5::sing_domain_source(host, port, initial);
         }
         _ => return Err(malformed()),
     };
@@ -166,6 +166,39 @@ fn decode_source(header: &[u8], initial: SocketAddr) -> io::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_reply_source_respects_the_domain_length_and_header_boundary() {
+        let initial = "127.0.0.1:53".parse().unwrap();
+        let expected = "[::1]:54".parse().unwrap();
+        for (domain, source) in [
+            (&b"\x03::1"[..], Some(expected)),
+            (b"\x05[::1]", Some(expected)),
+            (b"\x0areply.test", Some(initial)),
+            (b"\x04::1", None), // The payload length must not complete the domain.
+            (b"\x00", None),
+            (b"\x01\xff", None),
+            (b"\x03a b", None),
+        ] {
+            let (stream, mut peer) = tokio::io::duplex(128);
+            let socket = Xudp::new(stream, initial, None);
+            peer.write_u16(8 + domain.len() as u16).await.unwrap();
+            peer.write_all(&[0, 0, KEEP, DATA, UDP, 0, 54, 2])
+                .await
+                .unwrap();
+            peer.write_all(domain).await.unwrap();
+            peer.write_all(b"\x00\x02ok").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut output = [0; 2];
+            let result = socket.recv_from(&mut output).await;
+            if let Some(source) = source {
+                assert_eq!(result.unwrap(), (2, source));
+                assert_eq!(output, *b"ok");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn skips_control_frames_and_resumes_a_partial_datagram() {

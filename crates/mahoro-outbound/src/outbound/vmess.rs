@@ -36,7 +36,7 @@ use super::{
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target, with_pending_handshake,
+    ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_pending_handshake,
     with_remote_ip,
 };
 
@@ -439,7 +439,8 @@ impl ProxyAdapter for VmessAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let (command, destination) = match self.udp_mode {
                 VmessUdpMode::Fixed => (VMESS_CMD_UDP, SocksAddr::from_socket_addr(target)),
                 VmessUdpMode::PacketAddr => (
@@ -470,7 +471,7 @@ impl ProxyAdapter for VmessAdapter {
                 self,
                 socket,
                 target,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })

@@ -15,7 +15,7 @@ use mahoro_transport::uot::{UotClient, UotVersion};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayStore, DialContext, DirectIpPreference, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 use super::{
@@ -220,7 +220,8 @@ impl ProxyAdapter for AnyTlsAdapter {
                     "AnyTLS UDP is disabled",
                 ));
             }
-            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.preference);
+            let destination = resolution.resolve(&ctx.resolver, metadata).await?;
             let version = UotVersion::V2;
             let stream = self.open(&version.destination(), ctx).await?;
             let socket = UotClient::connect(stream, version, destination).await?;
@@ -228,7 +229,7 @@ impl ProxyAdapter for AnyTlsAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })

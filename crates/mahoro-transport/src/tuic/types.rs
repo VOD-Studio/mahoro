@@ -75,15 +75,9 @@ impl<T> PacketSender<T> {
 }
 
 impl<T> PacketReceiver<T> {
-    pub(super) async fn recv(&mut self) -> io::Result<T> {
-        match self.0.recv().await {
-            Some(Some(packet)) => Ok(packet),
-            Some(None) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "tuic: UDP receive queue overflow",
-            )),
-            None => Err(closed_error()),
-        }
+    /// `None` is an ordered gap, not an I/O error or an association close.
+    pub(super) async fn recv(&mut self) -> io::Result<Option<T>> {
+        self.0.recv().await.ok_or_else(closed_error)
     }
 }
 
@@ -563,13 +557,12 @@ impl<D: Default> Input<D> {
                     return Ok(packet);
                 }
                 Err(error) if incomplete(error) => {
-                    match self.receiver.recv().await {
-                        Ok(chunk) => self.buffer.extend_from_slice(&chunk),
-                        Err(error) => {
-                            // A missing delivery breaks both the byte stream and any v5 fragment bags.
+                    match self.receiver.recv().await? {
+                        Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                        None => {
+                            // No partial frame or v5 fragment may cross a queue gap.
                             self.buffer.clear();
                             self.defragger = D::default();
-                            return Err(error);
                         }
                     }
                 }

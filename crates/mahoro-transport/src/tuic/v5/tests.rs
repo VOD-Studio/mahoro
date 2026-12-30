@@ -191,7 +191,6 @@ fn fragments_match_datagrams_sent_by_the_pinned_client() {
         ("exact", v6(), 8, 4),
         ("single", v4(), 3, 4),
         ("empty", v4(), 0, 4),
-        ("wrapped-count", v4(), 257, 1),
     ];
     for (name, address, len, frag_size) in cases {
         let payload: Vec<u8> = (0..len).map(|index| index as u8).collect();
@@ -206,6 +205,41 @@ fn fragments_match_datagrams_sent_by_the_pinned_client() {
         }
     }
     assert!(fragments(&packet(1, 2, 1, 0, 1, v4(), b"x"), 0).is_none());
+}
+
+#[test]
+fn fragment_count_must_fit_before_any_datagram_is_built() {
+    // The pinned client's "wrapped-count" snapshot encodes 257 as one and repeats
+    // ID zero. Such chunks are delivered separately, not as the original packet.
+    let wrapped = Packet::new(1, 2, v4(), vec![0; 257]);
+    assert!(fragments(&wrapped, 1).is_none());
+
+    for address in [v4(), v6()] {
+        for count in [255, 256, 257] {
+            let payload = (0..count * 4).map(|n| n as u8).collect();
+            let whole = Packet::new(1, 2, address.clone(), payload);
+            let result = fragments(&whole, 4);
+            if count > 255 {
+                assert!(result.is_none(), "{count} cannot fit in FRAG_TOTAL");
+                continue;
+            }
+            let datagrams = result.unwrap();
+            assert_eq!(datagrams.len(), count);
+            let mut defragger = Defragger::default();
+            for (index, datagram) in datagrams.iter().enumerate() {
+                let (fragment, used) = Packet::decode(datagram).unwrap();
+                assert_eq!(used, datagram.len());
+                assert_eq!(fragment.frag_total, 255);
+                assert_eq!(usize::from(fragment.frag_id), index);
+                let delivered = defragger.feed(fragment);
+                if index + 1 == count {
+                    assert!(delivered.as_ref() == Some(&whole));
+                } else {
+                    assert!(delivered.is_none());
+                }
+            }
+        }
+    }
 }
 
 #[test]

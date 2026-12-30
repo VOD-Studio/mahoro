@@ -29,7 +29,7 @@ use super::quic_socket::{ConnectedProxy, RoutedSocket, open_endpoint};
 use super::{ClientKeyFiles, ech};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, resolve_udp_target,
     with_pending_handshake, with_remote_ip,
 };
 
@@ -499,7 +499,8 @@ impl ProxyAdapter for Hysteria {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let (session, association) = self
                 .request(context, |session| async move { session.associate().await })
                 .await?;
@@ -510,7 +511,7 @@ impl ProxyAdapter for Hysteria {
                     resolver: context.resolver.clone(),
                 }),
                 destination,
-                None,
+                resolution,
                 session.remote_addr().ip().to_string(),
             ))
         })
@@ -550,6 +551,7 @@ impl DatagramSocket for HysteriaDatagram {
                             dst_port,
                             ..Default::default()
                         },
+                        DirectIpPreference::DualStack,
                     )
                     .await?
                 }

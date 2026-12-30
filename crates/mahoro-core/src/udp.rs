@@ -10,15 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::TryFutureExt;
 use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::conn_trace::{FlowStatus, FlowTraceGuard, TraceStage};
 use mahoro_common::metadata::Metadata;
 use mahoro_common::notes;
-use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
-use mahoro_outbound::adapter::{
-    DatagramSocket, DirectIpPreference, TrackedDatagram, resolve_direct_udp_target,
-    resolve_udp_target,
-};
+use mahoro_dns::resolver::DnsResolver;
+use mahoro_outbound::adapter::{DatagramSocket, TrackedDatagram, UdpResolution};
 pub use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, Sleep, sleep};
@@ -58,13 +56,19 @@ async fn receive_until_idle<T>(
 /// and a failed write ends the relay. Ready writes never touch the timer.
 /// Pin the write at the call site to avoid reserving a second copy of the
 /// reply future for the entire lifetime of every UDP association.
-pub fn write_reply<'a>(
-    mut write: Pin<&'a mut impl Future<Output = io::Result<()>>>,
+pub fn write_reply<'a, T>(
+    mut write: Pin<&'a mut impl Future<Output = io::Result<T>>>,
     mut timer: Pin<&'a mut Sleep>,
-) -> impl Future<Output = io::Result<()>> + 'a {
+) -> impl Future<Output = io::Result<T>> + 'a {
     let mut armed = false;
     poll_fn(move |cx| {
         if let Poll::Ready(result) = write.as_mut().poll(cx) {
+            if let Err(error) = &result {
+                notes::udp(|udp| match error.kind() {
+                    io::ErrorKind::TimedOut => udp.writeback_timeouts += 1,
+                    _ => udp.writeback_errors += 1,
+                });
+            }
             return Poll::Ready(result);
         }
         if !armed {
@@ -72,6 +76,7 @@ pub fn write_reply<'a>(
             armed = true;
         }
         timer.as_mut().poll(cx).map(|()| {
+            notes::udp(|udp| udp.writeback_timeouts += 1);
             notes::finish("reply-timeout");
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -79,6 +84,14 @@ pub fn write_reply<'a>(
             ))
         })
     })
+}
+
+/// A nonfatal drop keeps the association alive but did not enqueue a reply.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UdpWriteBack {
+    Accepted,
+    QueueFull,
+    IncompatibleFamily,
 }
 
 /// Number of datagrams an inbound UDP session queues while establishing its outbound.
@@ -259,7 +272,7 @@ impl Tunnel {
         resolver: &DnsResolver,
         target: &SocksAddr,
         socket: &dyn DatagramSocket,
-        direct_ip_preference: Option<DirectIpPreference>,
+        resolution: UdpResolution,
     ) -> io::Result<SocketAddr> {
         let metadata = match target {
             SocksAddr::Domain(host, port) => Metadata {
@@ -285,19 +298,7 @@ impl Tunnel {
         if let Some(resolved) = socket.resolve_target(&metadata) {
             return resolved.await;
         }
-        if let Some(preference) = direct_ip_preference {
-            with_query_initiator(
-                QueryInitiator::Direct,
-                resolve_direct_udp_target(
-                    resolver.direct().unwrap_or(resolver),
-                    &metadata,
-                    preference,
-                ),
-            )
-            .await
-        } else {
-            resolve_udp_target(resolver, &metadata).await
-        }
+        resolution.resolve(resolver, &metadata).await
     }
 
     /// Routes the first datagram and uses the selected outbound for the rest of the session.
@@ -316,14 +317,19 @@ impl Tunnel {
             packets,
             lifetime,
             on_upload,
-            move |reply, origin, payload| write_back(reply, origin, payload.into_owned()),
+            move |reply, origin, payload| {
+                write_back(reply, origin, payload.into_owned()).map_ok(|()| UdpWriteBack::Accepted)
+            },
         )
         .await
     }
 
     /// Frame a reply directly from a socket's receive window. Only the
     /// returned future, not the borrowed packet, survives a pending write.
-    pub fn handle_udp_borrowed<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+    pub fn handle_udp_borrowed<
+        R: Clone + Send,
+        F: Future<Output = io::Result<UdpWriteBack>> + Send,
+    >(
         &self,
         mut metadata: Metadata,
         first: UdpPacket<R>,
@@ -351,7 +357,10 @@ impl Tunnel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn relay_udp_traced<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+    async fn relay_udp_traced<
+        R: Clone + Send,
+        F: Future<Output = io::Result<UdpWriteBack>> + Send,
+    >(
         &self,
         metadata: &mut Metadata,
         first: UdpPacket<R>,
@@ -436,7 +445,7 @@ impl Tunnel {
             }
         };
         let destination = outbound.destination;
-        let direct_ip_preference = outbound.direct_ip_preference;
+        let resolution = outbound.resolution;
         outbound.record_destination(metadata);
         if let Some(guard) = trace_guard.as_ref() {
             guard.mark_tracker_attached(&outbound.chain);
@@ -470,6 +479,7 @@ impl Tunnel {
         let activity = Mutex::new(Instant::now());
         let raw = socket.raw_datagram();
         let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
+        let observe = self.notes().is_some();
         let upload = async {
             initial?;
             let mut ready = Some((first.payload, first.reply, destination));
@@ -506,10 +516,11 @@ impl Tunnel {
                             &packet.resolver,
                             &packet.target,
                             socket.as_ref(),
-                            direct_ip_preference,
+                            resolution,
                         ))
                         .await
                         else {
+                            notes::udp(|udp| udp.lookup_errors += 1);
                             continue;
                         };
                         route
@@ -526,9 +537,17 @@ impl Tunnel {
                     None => socket.send_to(&payload, addr).await,
                 };
                 if let Ok(size) = sent {
+                    if observe {
+                        notes::udp(|udp| {
+                            udp.send_accepted += 1;
+                            udp.empty_sends += u64::from(payload.is_empty());
+                        });
+                    }
                     on_upload(&reply);
                     tracker.0.record_upload(size as i64);
                     *activity.lock().expect("UDP activity") = Instant::now();
+                } else {
+                    notes::udp(|udp| udp.send_errors += 1);
                 }
             }
             if matches!(lifetime, UdpSessionLifetime::IdleTimeout) {
@@ -549,6 +568,9 @@ impl Tunnel {
                     let route = route.lock().expect("UDP route");
                     (route.0.restore(from), route.1.clone())
                 };
+                if observe {
+                    notes::udp(|udp| udp.replies += 1);
+                }
                 tracker.0.record_download(payload.len() as i64);
                 if !first_reply_recorded
                     && !payload.is_empty()
@@ -584,7 +606,20 @@ impl Tunnel {
                     idle_expired.store(true, std::sync::atomic::Ordering::Release);
                     return Ok(());
                 };
-                write_reply(std::pin::pin!(packet?), idle.as_mut()).await?;
+                let write = packet.inspect_err(|error| {
+                    notes::udp(|udp| match error.kind() {
+                        io::ErrorKind::TimedOut => udp.receive_timeouts += 1,
+                        _ => udp.receive_errors += 1,
+                    });
+                })?;
+                let result = write_reply(std::pin::pin!(write), idle.as_mut()).await?;
+                if observe {
+                    notes::udp(|udp| match result {
+                        UdpWriteBack::Accepted => udp.writeback_accepted += 1,
+                        UdpWriteBack::QueueFull => udp.writeback_queue_full += 1,
+                        UdpWriteBack::IncompatibleFamily => udp.incompatible_family += 1,
+                    });
+                }
                 *activity.lock().expect("UDP activity") = Instant::now();
             }
         };

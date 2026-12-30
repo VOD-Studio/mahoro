@@ -163,11 +163,9 @@ impl Dialer {
         self
     }
 
-    #[must_use]
-    pub fn with_tcp_options(mut self, multipath: bool, fast_open: bool) -> Self {
-        self.default_options.multipath |= multipath;
-        self.default_options.fast_open |= fast_open;
-        self
+    /// Overrides for a node-local dialer, without changing the address race policy.
+    pub fn default_options_mut(&mut self) -> &mut DialOptions {
+        &mut self.default_options
     }
 
     /// Returns the dialer's default options.

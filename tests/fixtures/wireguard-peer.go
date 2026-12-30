@@ -161,6 +161,13 @@ func dnsReply(query []byte, v4, v6 netip.Addr, network string) []byte {
 		} else if question.Qtype == dns.TypeA {
 			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
 		}
+	case "first.wg.test.", "second.wg.test.":
+		switch question.Qtype {
+		case dns.TypeA:
+			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}
+		case dns.TypeAAAA:
+			reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: v6.AsSlice()}}
+		}
 	case "ipv4.wg.test.":
 		if question.Qtype == dns.TypeA {
 			reply.Answer = []dns.RR{&dns.A{Hdr: header, A: v4.AsSlice()}}

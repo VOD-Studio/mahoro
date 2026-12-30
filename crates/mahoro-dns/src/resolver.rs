@@ -70,6 +70,7 @@ pub struct DnsResolver {
     initiator: QueryInitiator,
     implicit_system: bool,
     ipv6: AtomicBool,
+    client_ipv6: AtomicBool,
     follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
     #[cfg(feature = "embed")]
@@ -120,6 +121,9 @@ impl DnsResolver {
     }
 
     fn build(mut config: ResolverConfig, implicit_system: bool) -> Self {
+        if config.ipv6_timeout.is_zero() {
+            config.ipv6_timeout = types::DEFAULT_IPV6_TIMEOUT;
+        }
         #[cfg(feature = "embed")]
         if let Some(hosts) = Arc::get_mut(&mut config.hosts) {
             hosts.enable_updates();
@@ -202,6 +206,7 @@ impl DnsResolver {
             response_rules: Box::default(),
             upstream_status: OnceLock::new(),
             ipv6: AtomicBool::new(config.ipv6),
+            client_ipv6: AtomicBool::new(config.client_ipv6),
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             #[cfg(feature = "embed")]
@@ -357,6 +362,7 @@ impl DnsResolver {
         let mut resolver = Self::with_bootstrap(
             ResolverConfig {
                 ipv6: config.ipv6,
+                ipv6_timeout: config.ipv6_timeout,
                 tcp_concurrent: self.tcp_concurrent.load(Ordering::Relaxed),
                 nameservers,
                 policy,
@@ -373,6 +379,11 @@ impl DnsResolver {
         resolver.system_dns = self.system_dns.clone();
         resolver.initiator = _initiator;
         Some(Box::new(resolver))
+    }
+
+    /// Dual-stack grace period for independent overlay resolvers.
+    pub fn ipv6_timeout(&self) -> std::time::Duration {
+        self.config.ipv6_timeout
     }
 
     pub fn direct(&self) -> Option<&Self> {
@@ -397,6 +408,7 @@ impl DnsResolver {
             ResolverConfig {
                 nameservers: servers,
                 ipv6,
+                ipv6_timeout: self.config.ipv6_timeout,
                 hosts: self.config.hosts.clone(),
                 tls_options: self.config.tls_options.clone(),
                 ..ResolverConfig::default()
@@ -446,9 +458,19 @@ impl DnsResolver {
         self.bootstrap.ipv6.store(enabled, Ordering::Relaxed);
     }
 
-    fn ipv6_enabled(&self) -> bool {
+    pub fn set_client_ipv6(&self, enabled: bool) {
+        self.client_ipv6.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether application lookups may request IPv6, independently of the DNS listener.
+    #[must_use]
+    pub fn ipv6_enabled(&self) -> bool {
         self.ipv6.load(Ordering::Relaxed)
             && (!self.follow_global_ipv6 || self.bootstrap.ipv6.load(Ordering::Relaxed))
+    }
+
+    fn client_ipv6_enabled(&self) -> bool {
+        self.ipv6_enabled() && self.client_ipv6.load(Ordering::Relaxed)
     }
 
     fn fake_ipv6_enabled(&self) -> bool {
@@ -456,7 +478,7 @@ impl DnsResolver {
         if !self.bootstrap.fake_ipv6.load(Ordering::Relaxed) {
             return false;
         }
-        self.ipv6_enabled()
+        self.client_ipv6_enabled()
     }
 
     pub fn set_tcp_concurrent(&self, enabled: bool) {

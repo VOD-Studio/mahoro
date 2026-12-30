@@ -260,7 +260,7 @@ async fn dns_request(listener: &TcpListener) -> TcpStream {
 async fn token_and_future_drop_cancel_the_underlying_dns_exchange() {
     timeout(LIMIT, async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let yaml = format!("dns:\n  enable: true\n  ipv6: false\n  nameserver: ['tcp://{}']\nrules: ['MATCH,DIRECT']", listener.local_addr().unwrap());
+        let yaml = format!("ipv6: false\ndns:\n  enable: true\n  nameserver: ['tcp://{}']\nrules: ['MATCH,DIRECT']", listener.local_addr().unwrap());
         let config = parse_and_validate(yaml.as_bytes()).unwrap();
         let tunnel = Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap();
         let context = tunnel.dial_context();

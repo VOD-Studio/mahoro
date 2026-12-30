@@ -474,7 +474,7 @@ impl ProxyAdapter for EasyTier {
                 self,
                 Box::new(EasyTierDatagram { socket, overlay }),
                 destination,
-                None,
+                Default::default(),
                 String::new(),
             ))
         })

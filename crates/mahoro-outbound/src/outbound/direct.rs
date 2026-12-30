@@ -15,11 +15,11 @@ use mahoro_transport::mkcp;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 
+use super::config::NetworkOptions;
 use super::resolve_target_addrs;
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    OwnedDatagram, ProxyAdapter, ProxyType, RawDatagram, TrackedDatagram,
-    resolve_direct_udp_target, with_pending_handshake, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, OwnedDatagram, ProxyAdapter,
+    ProxyType, RawDatagram, TrackedDatagram, UdpResolution, with_pending_handshake, with_remote_ip,
 };
 
 /// Direct outbound (`DIRECT`).
@@ -27,16 +27,9 @@ use crate::adapter::{
 pub struct DirectAdapter {
     name: String,
     kind: ProxyType,
-    config: DirectConfig,
+    config: NetworkOptions,
     delays: DelayStore,
     loopback: Option<LoopbackDetector>,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct DirectConfig {
-    pub(super) interface: Option<String>,
-    pub(super) routing_mark: Option<u32>,
-    pub(super) ip_preference: DirectIpPreference,
 }
 
 impl DirectAdapter {
@@ -45,7 +38,7 @@ impl DirectAdapter {
         Self::with_config(
             "DIRECT".to_owned(),
             ProxyType::Direct,
-            DirectConfig::default(),
+            NetworkOptions::default(),
         )
     }
 
@@ -53,11 +46,11 @@ impl DirectAdapter {
         Self::with_config(
             "COMPATIBLE".to_owned(),
             ProxyType::Compatible,
-            DirectConfig::default(),
+            NetworkOptions::default(),
         )
     }
 
-    pub(super) fn with_config(name: String, kind: ProxyType, config: DirectConfig) -> Self {
+    pub(super) fn with_config(name: String, kind: ProxyType, config: NetworkOptions) -> Self {
         Self {
             name,
             kind,
@@ -69,19 +62,16 @@ impl DirectAdapter {
 
     fn socket_options(&self, ctx: &DialContext, skip_interface: bool) -> Option<DialOptions> {
         let defaults = ctx.dialer.default_options();
-        if self.config.interface.is_none()
-            && self.config.routing_mark.is_none()
+        if !self.config.has_socket_options()
             && !(skip_interface && defaults.interface_name.is_some())
         {
             return None;
         }
         let mut options = defaults.clone();
-        options.routing_mark = self.config.routing_mark.or(options.routing_mark);
-        options.interface_name = if skip_interface {
-            None
-        } else {
-            self.config.interface.clone().or(options.interface_name)
-        };
+        self.config.apply(&mut options);
+        if skip_interface {
+            options.interface_name = None;
+        }
         Some(options)
     }
 
@@ -261,6 +251,7 @@ impl DatagramRelay {
             if peer == self.address {
                 return Ok(size);
             }
+            mahoro_common::notes::udp(|udp| udp.filtered_peers += 1);
         }
     }
 }
@@ -398,15 +389,8 @@ impl ProxyAdapter for DirectAdapter {
             {
                 return Err(reject_loopback(metadata));
             }
-            let target = with_query_initiator(
-                QueryInitiator::Direct,
-                resolve_direct_udp_target(
-                    ctx.resolver.direct().unwrap_or(&ctx.resolver),
-                    metadata,
-                    self.config.ip_preference,
-                ),
-            )
-            .await?;
+            let resolution = UdpResolution::Direct(self.config.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let options = self.socket_options(ctx, target.ip().is_loopback());
             let bind_socket = || -> io::Result<(tokio::net::UdpSocket, bool)> {
                 match ctx.dialer.bind_udp_for(
@@ -461,12 +445,59 @@ impl ProxyAdapter for DirectAdapter {
                     dual_stack,
                 }),
                 target,
-                Some(self.config.ip_preference),
+                resolution,
                 String::new(),
             ))
         })
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+#[tokio::test]
+async fn direct_udp_preserves_final_addresses_but_not_rule_lookups() {
+    use crate::adapter::DirectIpPreference;
+    use mahoro_common::constant::DnsMode;
+    use mahoro_common::metadata::ScopedIpv6;
+    use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
+
+    let resolver = DnsResolver::new(ResolverConfig::default()).with_direct(
+        vec![NameServer::parse("rcode://name_error").unwrap()],
+        false,
+    );
+    let direct = UdpResolution::Direct(DirectIpPreference::DualStack);
+    let target: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    let mut metadata = Metadata {
+        host: "retained.test".into(),
+        dst_ip: Some(target.ip()),
+        dst_port: target.port(),
+        ..Default::default()
+    };
+    for mode in [DnsMode::Mapping, DnsMode::Hosts] {
+        metadata.dns_mode = mode;
+        assert_eq!(direct.resolve(&resolver, &metadata).await.unwrap(), target);
+    }
+    metadata.dns_mode = DnsMode::FakeIp;
+    assert!(direct.resolve(&resolver, &metadata).await.is_err());
+    assert_eq!(
+        UdpResolution::default()
+            .resolve(&resolver, &metadata)
+            .await
+            .unwrap(),
+        target
+    );
+
+    let address: Ipv6Addr = "fe80::1".parse().unwrap();
+    metadata.dst_ip = Some(address.into());
+    metadata.dst_ip_scope = Some(ScopedIpv6 {
+        address,
+        zone: "42".into(),
+    });
+    for policy in [direct, UdpResolution::Main(DirectIpPreference::Ipv4Only)] {
+        assert_eq!(
+            policy.resolve(&resolver, &metadata).await.unwrap(),
+            "[fe80::1%42]:1234".parse().unwrap()
+        );
     }
 }

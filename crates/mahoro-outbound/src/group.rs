@@ -383,6 +383,8 @@ macro_rules! group_dispatch {
             Some(&self.proxies.test_url)
         }
 
+        // Like mihomo's proxy wrapper, each group owns its health. Inherit
+        // ProxyAdapter::alive so an untested URL never consults the children.
         fn delay_store(&self) -> Option<&DelayStore> {
             Some(&self.delays)
         }
@@ -516,9 +518,6 @@ impl ProxyAdapter for SelectorGroup {
 
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
-    }
-    fn alive(&self) -> bool {
-        self.current().alive()
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
@@ -774,9 +773,6 @@ impl ProxyAdapter for UrlTestGroup {
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
-    fn alive(&self) -> bool {
-        self.proxies.members().iter().any(|p| p.alive())
-    }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
     }
@@ -979,9 +975,6 @@ impl ProxyAdapter for FallbackGroup {
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
-    fn alive(&self) -> bool {
-        self.proxies.members().iter().any(|p| p.alive())
-    }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
     }
@@ -1095,9 +1088,6 @@ impl ProxyAdapter for LoadBalanceGroup {
 
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp
-    }
-    fn alive(&self) -> bool {
-        self.proxies.members().iter().any(|p| p.alive())
     }
     fn info(&self) -> ProxyInfo {
         self.meta.info(self)
@@ -1417,6 +1407,39 @@ mod tests {
             ["node-a", "node-a", "node-b"]
         );
         assert_eq!(registry["manual"].all().unwrap(), ["DIRECT"]);
+    }
+
+    #[test]
+    fn fallback_pin_tracks_the_group_probe_not_the_selected_leaf() {
+        let leaf = Arc::new(DirectAdapter::new());
+        let inner = Arc::new(
+            SelectorGroup::new(
+                "Inner".into(),
+                vec![leaf.clone()],
+                None,
+                GroupMeta::default(),
+            )
+            .unwrap(),
+        );
+        let outer = FallbackGroup::new(
+            "Outer".into(),
+            vec![Arc::new(DirectAdapter::compatible()), inner.clone()],
+            GroupMeta::default(),
+        )
+        .unwrap();
+        outer.select("Inner").unwrap();
+
+        leaf.record_delay(0);
+        assert_eq!(
+            outer.chain(&Metadata::default()),
+            ["DIRECT", "Inner", "Outer"]
+        );
+        assert_eq!(outer.fixed().as_deref(), Some("Inner"));
+
+        leaf.record_delay(5);
+        inner.record_delay(0);
+        assert_eq!(outer.chain(&Metadata::default()), ["COMPATIBLE", "Outer"]);
+        assert_eq!(outer.fixed().as_deref(), Some(""));
     }
 
     #[test]

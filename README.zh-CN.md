@@ -54,6 +54,8 @@ HTTP(S) 的 `/mahoro/` 接口需要设置非空 Controller `secret` 并发送 `A
 
 设置 `connection-notes: true` 后，`GET /mahoro/notes` 列出近期真实连接及未建连的拨号失败；`GET /mahoro/notes/{id}` 按记录 ID 或连接 ID 查询。从接入起按单调时钟计微秒，规则序号从 1 开始，脚本耗时单位为微秒。内存中最多保留 256 条流，每条自接入起最长 120 秒、48 个事件、每个代理标签最多 96 字节，重载清空。`omitted`、`evicted` 分别统计省略的事件和淘汰的流，结束原因单独保留。不记录 URL、报文、凭据或 HTTP 内容。
 
+列表的 `udp_drops` 统计本次加载以来的准入和排队丢包。单条流的 `udp` 计数区分目标解析失败、发送失败、已接受发送（含空包 `empty_sends`）、来源过滤、接收错误与超时、已收到的回复及回写结果。`incompatible_family` 在 Fake-IP 还原后判断。零回复只表示未观察到回复；适配器或本地回写队列接受了报文，也不代表对端已收到。嵌入端可通过 `TunFdOptions.health` 按单次挂载查看完整写入、短写、读写错误、背压和读 EOF，不将设备故障归给某条流。
+
 需要详细记录时，可独立开启 `connection-trace: {enable: true}`，通过 `GET /mahoro/traces` 和 `GET /mahoro/traces/{id}` 查询。详细记录可包含来源、目的地址、匹配规则和流量。两项同时开启时，连接建立后可用简要记录的 `tracker` 查询对应详细记录。两项默认均关闭。
 
 ### 自动组与链式代理

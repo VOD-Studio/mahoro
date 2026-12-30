@@ -9,7 +9,7 @@ use std::time::Duration;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
-use mahoro_net::datagram_queue::wildcard_addr;
+use mahoro_net::datagram_queue::{DatagramQueue, wildcard_addr};
 use mahoro_net::interfaces::scoped_socket_address;
 use mahoro_tls::{
     ca::{global_trust_roots, system_trust_roots},
@@ -45,8 +45,7 @@ use tokio::task::JoinHandle;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 use super::{quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
@@ -72,11 +71,18 @@ struct SudokuV2Outbound {
     interface: Option<String>,
     routing_mark: Option<u32>,
     ip_preference: DirectIpPreference,
-    client: Arc<tsudoku::Client>,
+    handshake: Arc<tsudoku::session::Client>,
+    conns: usize,
+    cached_client: Mutex<Option<CachedV2Client>>,
     httpht: Option<V2HttphtConfig>,
     cached_httpht: Mutex<Option<CachedV2Httpht>>,
     tcp_quic: bool,
     udp_quic: bool,
+}
+
+struct CachedV2Client {
+    context: PooledDialContext,
+    client: Arc<tsudoku::Client>,
 }
 
 struct V2HttphtConfig {
@@ -399,7 +405,9 @@ impl SudokuAdapter {
                 ip_preference: DirectIpPreference::from_config(
                     &text("ip-version")?.unwrap_or_default(),
                 ),
-                client: Arc::new(tsudoku::Client::new(hs, conns)),
+                handshake: Arc::new(hs),
+                conns,
+                cached_client: Mutex::default(),
                 httpht,
                 cached_httpht: Mutex::default(),
                 tcp_quic,
@@ -1192,7 +1200,11 @@ impl ProxyAdapter for SudokuAdapter {
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
             validate_destination(metadata)?;
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(match &self.mode {
+                SudokuMode::V1 { endpoint, .. } => endpoint.ip_preference,
+                SudokuMode::V2(v2) => v2.ip_preference,
+            });
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             match &self.mode {
                 SudokuMode::V1 {
                     endpoint,
@@ -1206,7 +1218,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(uot::Client::new(stream)),
                         destination,
-                        None,
+                        resolution,
                         endpoint.host.clone(),
                     ))
                 }
@@ -1216,7 +1228,7 @@ impl ProxyAdapter for SudokuAdapter {
                         self,
                         Box::new(V2DatagramSocket(dgrams)),
                         destination,
-                        None,
+                        resolution,
                         v2.host.clone(),
                     ))
                 }
@@ -1230,6 +1242,24 @@ impl ProxyAdapter for SudokuAdapter {
 }
 
 impl SudokuV2Outbound {
+    // A pooled QUIC connection already owns its UDP route. Match the dial
+    // context before asking the client to reuse it, not just on fresh dials.
+    fn client(&self, context: &DialContext) -> Arc<tsudoku::Client> {
+        let mut slot = self
+            .cached_client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = slot.as_ref().filter(|c| c.context.matches(context)) {
+            return cached.client.clone();
+        }
+        let client = Arc::new(tsudoku::Client::new(self.handshake.clone(), self.conns));
+        *slot = Some(CachedV2Client {
+            context: PooledDialContext::new(context),
+            client: client.clone(),
+        });
+        client
+    }
+
     async fn dial_raw_tcp(&self, context: &DialContext) -> io::Result<BoxedStream> {
         if let Some(upstream) = context.dial_via_proxy(&self.host, self.port).await? {
             return Ok(upstream);
@@ -1305,13 +1335,19 @@ impl SudokuV2Outbound {
                 let peer =
                     resolve_proxy_peer(&this.host, this.port, this.ip_preference, &ctx.resolver)
                         .await?;
+                if let Some(socket) = ctx.dial_datagram_via_proxy(peer).await? {
+                    let relay = quic_socket::ConnectedProxy::new(socket, peer, true);
+                    return Ok(tsudoku::UdpCarrier::Routed(DatagramQueue::new(Box::new(
+                        relay,
+                    ))));
+                }
                 let mut options = ctx.dialer.default_options().clone();
                 options.interface_name = this.interface.clone().or(options.interface_name);
                 options.routing_mark = this.routing_mark.or(options.routing_mark);
                 let socket = ctx
                     .dialer
                     .bind_udp_for(wildcard_addr(peer), peer, Some(&options))?;
-                Ok((socket, peer))
+                Ok(tsudoku::UdpCarrier::Direct(socket, peer))
             })
         })
     }
@@ -1434,11 +1470,11 @@ impl SudokuV2Outbound {
     ) -> io::Result<BoxedStream> {
         if self.tcp_quic {
             let udp = self.udp_dialer(context);
-            let stream = self.client.dial_quic_tcp(target, &udp).await?;
+            let stream = self.client(context).dial_quic_tcp(target, &udp).await?;
             Ok(Box::new(stream))
         } else {
             let dial = self.stream_dialer(context);
-            let stream = self.client.dial_tcp(target, &dial).await?;
+            let stream = self.client(context).dial_tcp(target, &dial).await?;
             Ok(Box::new(stream))
         }
     }
@@ -1449,10 +1485,10 @@ impl SudokuV2Outbound {
     ) -> io::Result<tsudoku::Datagrams> {
         if self.udp_quic {
             let udp = self.udp_dialer(context);
-            self.client.listen_quic_udp(&udp).await
+            self.client(context).listen_quic_udp(&udp).await
         } else {
             let dial = self.stream_dialer(context);
-            self.client.listen_udp(&dial).await
+            self.client(context).listen_udp(&dial).await
         }
     }
 }
@@ -1511,6 +1547,9 @@ impl DatagramSocket for uot::Client<ClientStream<BoxedStream>> {
         Box::pin(uot::Client::recv_from(self, buffer))
     }
 }
+
+#[cfg(test)]
+mod v2_tests;
 
 #[cfg(test)]
 mod authority_tests {

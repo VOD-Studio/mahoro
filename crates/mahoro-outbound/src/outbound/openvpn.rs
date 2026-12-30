@@ -22,7 +22,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
     with_remote_ip,
 };
 
@@ -235,7 +235,7 @@ impl ProxyAdapter for OpenVpn {
                     preference: self.config.preference,
                 }),
                 destination,
-                None,
+                Default::default(),
                 self.config.server.clone(),
             ))
         })
@@ -253,9 +253,9 @@ async fn udp_target(
         if !target.host.is_empty() {
             target.dst_ip = None;
         }
-        return resolve_direct_udp_target(dns, &target, preference).await;
+        return resolve_udp_target(dns, &target, preference).await;
     }
-    resolve_direct_udp_target(resolver, metadata, preference).await
+    resolve_udp_target(resolver, metadata, preference).await
 }
 
 async fn addresses(

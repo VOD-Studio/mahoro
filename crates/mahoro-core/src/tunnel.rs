@@ -557,8 +557,8 @@ impl Tunnel {
     }
 
     /// A replacement configuration always gets a fresh, empty window.
-    pub fn notes(&self) -> Option<&notes::Store> {
-        self.notes.as_deref()
+    pub fn notes(&self) -> Option<&Arc<notes::Store>> {
+        self.notes.as_ref()
     }
 
     pub(crate) fn trace_flow(

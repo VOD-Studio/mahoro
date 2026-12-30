@@ -66,16 +66,21 @@ impl DnsResolver {
         self.fakeip_pool(ip)?.look_back(ip)
     }
 
-    /// Returns `true` if `ip` belongs to the configured FakeIP v4 or v6 pool.
+    /// Classifies FakeIP destinations, excluding the gateway and last address of each prefix.
     #[must_use]
     pub fn is_fakeip(&self, ip: IpAddr) -> bool {
-        self.fakeip_pool(ip).is_some_and(|pool| pool.contains(ip))
+        self.matching_fakeip_pool(ip).is_some()
     }
 
     #[must_use]
     pub fn is_unleased_fakeip(&self, ip: IpAddr) -> bool {
+        self.matching_fakeip_pool(ip)
+            .is_some_and(|pool| !pool.exist(ip))
+    }
+
+    fn matching_fakeip_pool(&self, ip: IpAddr) -> Option<&FakeIpPool> {
         self.fakeip_pool(ip)
-            .is_some_and(|pool| pool.contains(ip) && !pool.exist(ip))
+            .filter(|pool| pool.contains(ip) && ip != pool.gateway() && ip != pool.broadcast())
     }
 
     fn fakeip_pool(&self, ip: IpAddr) -> Option<&FakeIpPool> {
@@ -235,5 +240,38 @@ impl DnsResolver {
             pool.filter(|pool| pool.is_persistent())
                 .map(|pool| pool.allocation_range())
         })
+    }
+}
+
+#[test]
+fn fakeip_classification_excludes_only_the_gateway_and_last_address_in_each_prefix() {
+    use super::ResolverConfig;
+    use mahoro_common::constant::DnsMode;
+
+    let v4 = Arc::new(FakeIpPool::new("198.18.0.3/29", 8).unwrap());
+    let v6 = Arc::new(FakeIpPool::new("fd00:198:18::3/125", 8).unwrap());
+    let resolver = DnsResolver::new(ResolverConfig {
+        mode: DnsMode::FakeIp,
+        ipv6: true,
+        fakeip_v4: Some(v4.clone()),
+        fakeip_v6: Some(v6.clone()),
+        ..Default::default()
+    });
+
+    for (pool, prefix) in [(v4, "198.18.0."), (v6, "fd00:198:18::")] {
+        let address = |offset| format!("{prefix}{offset}").parse::<IpAddr>().unwrap();
+        assert_eq!(pool.lookup("leased.test").unwrap(), address(4));
+        for offset in 0..=8 {
+            let ip = address(offset);
+            let fake = matches!(offset, 0 | 2..=6);
+            assert_eq!(pool.contains(ip), offset <= 7, "{ip}");
+            assert_eq!(resolver.is_fakeip(ip), fake, "{ip}");
+            assert_eq!(resolver.is_unleased_fakeip(ip), fake && offset != 4, "{ip}");
+            assert_eq!(
+                resolver.lookup_fakeip_host(ip).as_deref(),
+                (offset == 4).then_some("leased.test"),
+                "{ip}"
+            );
+        }
     }
 }

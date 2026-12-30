@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use dashmap::{DashMap, mapref::entry::Entry, try_result::TryResult};
 use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::notes::UdpDrop;
 use mahoro_core::tunnel::{ForwardingGeneration, Tunnel};
-use mahoro_core::udp::{UdpPacket, UdpSessionLifetime};
+use mahoro_core::udp::{UdpPacket, UdpSessionLifetime, UdpWriteBack};
 use mahoro_core::udp_dispatch::{SessionInbox, SessionSender, UdpAssociationId, UdpDispatchKey};
 use mahoro_net::transparent;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
@@ -321,9 +322,11 @@ impl UdpSessions {
                 if size > UDP_RECEIVE_BUFFER_SIZE {
                     continue;
                 }
-                if let Some((ingress, format)) = inbound(peer, &mut buffer[..size])
-                    && ingress.tunnel.allows_inbound(ingress.inbound_type)
-                {
+                if let Some((ingress, format)) = inbound(peer, &mut buffer[..size]) {
+                    if !ingress.tunnel.allows_inbound(ingress.inbound_type) {
+                        UdpDrop::AdmissionRejected.record(ingress.tunnel.notes());
+                        continue;
+                    }
                     let reply = match format {
                         UdpReplyFormat::Shadowsocks2022(codec) => {
                             let mut routes = roaming.lock().expect("Shadowsocks 2022 reply routes");
@@ -473,9 +476,10 @@ impl UdpSessions {
         metadata: impl FnOnce(&SocksAddr) -> Metadata + Send + 'static,
     ) {
         let Some(permit) = tunnel.admit_forwarding(incoming.inbound_type) else {
+            UdpDrop::AdmissionRejected.record(tunnel.notes());
             return;
         };
-        tunnel.udp_dispatcher().dispatch_with_handoff(key, |offer| {
+        let admitted = tunnel.udp_dispatcher().dispatch_with_handoff(key, |offer| {
             let target = incoming
                 .target
                 .routing_address()
@@ -508,6 +512,7 @@ impl UdpSessions {
             let payload = incoming.payload.into_owned();
             Some(crate::listener::queued(move || {
                 if permit.is_cancelled() {
+                    UdpDrop::AdmissionRejected.record(tunnel.notes());
                     return;
                 }
                 let packet = UdpPacket {
@@ -519,6 +524,9 @@ impl UdpSessions {
                 Self::admit(&senders, key, tunnel, permit, packet, lifetime, metadata);
             }))
         });
+        if !admitted {
+            UdpDrop::DispatchRejected.record(tunnel.notes());
+        }
     }
 
     fn admit(
@@ -531,6 +539,7 @@ impl UdpSessions {
         metadata: impl FnOnce(&SocksAddr) -> Metadata,
     ) {
         if !tunnel.accepts_udp_target(&packet.target) {
+            UdpDrop::InvalidTarget.record(tunnel.notes());
             return;
         }
         let session_key = SessionKey {
@@ -544,7 +553,11 @@ impl UdpSessions {
             && !existing.get().generation.is_cancelled()
         {
             match existing.get().sender.try_send(packet) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    UdpDrop::SessionFull.record(tunnel.notes());
+                    return;
+                }
                 Err(mpsc::error::TrySendError::Closed(packet)) => packet,
             }
         } else {
@@ -746,7 +759,7 @@ impl WriteBack {
         key: UdpDispatchKey,
         origin: SocketAddr,
         payload: Cow<'_, [u8]>,
-    ) -> impl Future<Output = io::Result<()>> + use<'a> {
+    ) -> impl Future<Output = io::Result<UdpWriteBack>> + use<'a> {
         // Framing must finish before the receive window is reused. A blocked
         // reply keeps only the final wire packet, never a second payload copy.
         let packet = Self::frame(&reply, origin, payload);
@@ -783,9 +796,10 @@ impl WriteBack {
                     let UdpDispatchKey::Source(peer) = key else {
                         unreachable!("TUN UDP source")
                     };
-                    socket.send(origin, peer, payload).await
+                    return socket.send(origin, peer, payload).await;
                 }
-            }
+            }?;
+            Ok(UdpWriteBack::Accepted)
         }
     }
 
@@ -844,26 +858,41 @@ impl WriteBack {
                     break;
                 };
                 if sender.is_closed() {
+                    UdpDrop::SessionClosed.record(tunnel.notes());
                     break;
                 }
                 let Some(permit) = tunnel.admit_forwarding(InboundType::TProxy) else {
+                    UdpDrop::AdmissionRejected.record(tunnel.notes());
                     break;
                 };
-                tunnel
-                    .udp_dispatcher()
-                    .dispatch(UdpDispatchKey::Source(peer), || {
-                        let packet = UdpPacket {
-                            target: target.clone(),
-                            payload: buf[..size].to_vec(),
-                            resolver: tunnel.resolver().clone(),
-                            reply: Reply::Transparent,
-                        };
-                        crate::listener::queued(move || {
-                            if !permit.is_cancelled() {
-                                let _ = sender.try_send(packet);
-                            }
-                        })
-                    });
+                let admitted =
+                    tunnel
+                        .udp_dispatcher()
+                        .dispatch(UdpDispatchKey::Source(peer), || {
+                            let notes = tunnel.notes().cloned();
+                            let packet = UdpPacket {
+                                target: target.clone(),
+                                payload: buf[..size].to_vec(),
+                                resolver: tunnel.resolver().clone(),
+                                reply: Reply::Transparent,
+                            };
+                            crate::listener::queued(move || {
+                                if permit.is_cancelled() {
+                                    UdpDrop::AdmissionRejected.record(notes.as_ref());
+                                } else if let Err(error) = sender.try_send(packet) {
+                                    match error {
+                                        mpsc::error::TrySendError::Full(_) => UdpDrop::SessionFull,
+                                        mpsc::error::TrySendError::Closed(_) => {
+                                            UdpDrop::SessionClosed
+                                        }
+                                    }
+                                    .record(notes.as_ref());
+                                }
+                            })
+                        });
+                if !admitted {
+                    UdpDrop::DispatchRejected.record(tunnel.notes());
+                }
             }
         });
         state.sockets.insert(origin, socket.clone());
@@ -878,24 +907,31 @@ pub(crate) struct TunSocket(mahoro_tun::device::UdpSocket);
 impl TunSocket {
     /// Writes an answer from `origin` to the host's `peer`. An answer from an address of the
     /// other family than the peer's, which no IP packet can carry, is dropped.
-    async fn send(&self, origin: SocketAddr, peer: SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+    async fn send(
+        &self,
+        origin: SocketAddr,
+        peer: SocketAddr,
+        payload: Vec<u8>,
+    ) -> io::Result<UdpWriteBack> {
         let origin = match (origin.ip().to_canonical(), peer) {
             (IpAddr::V4(ip), SocketAddr::V6(_)) => {
                 SocketAddr::new(ip.to_ipv6_mapped().into(), origin.port())
             }
-            (IpAddr::V6(_), SocketAddr::V4(_)) => return Ok(()),
+            (IpAddr::V6(_), SocketAddr::V4(_)) => return Ok(UdpWriteBack::IncompatibleFamily),
             (ip, _) => SocketAddr::new(ip, origin.port()),
         };
         let datagram = mahoro_tun::device::Datagram::new(origin, peer, payload.into());
-        self.0.send(&[datagram]).await.map_err(io::Error::from)
+        self.0.send(&[datagram]).await.map_err(io::Error::from)?;
+        Ok(UdpWriteBack::Accepted)
     }
 }
 
 #[cfg(test)]
+mod notes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "embed")]
-    use mahoro_core::config::RawConfig;
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_frame_releases_the_queue_but_each_write_gets_a_fresh_deadline() {
@@ -927,14 +963,7 @@ mod tests {
     async fn new_uploads_cannot_pin_a_blocked_udp_reply() {
         use tokio::time::{advance, pause, resume, timeout};
 
-        let tunnel = Tunnel::from_raw_config(
-            &RawConfig {
-                rules: vec!["MATCH,DIRECT".into()],
-                ..RawConfig::default()
-            },
-            None,
-        )
-        .unwrap();
+        let tunnel = notes_tests::direct();
         let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let remote = backend.local_addr().unwrap();
         let packet = |byte| UdpPacket {
@@ -989,6 +1018,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(tunnel.stats().is_empty());
+        let record = notes_tests::details(&tunnel);
+        assert_eq!(record["outcome"], "reply-timeout");
+        assert_eq!(record["udp"]["writeback_timeouts"], 1);
+        assert_eq!(record["udp"]["writeback_errors"], 0);
+        assert_eq!(record["udp"]["send_accepted"], 2);
     }
 
     #[tokio::test]
@@ -1104,14 +1138,7 @@ mod tests {
     #[cfg(feature = "embed")]
     #[tokio::test]
     async fn queued_packet_cannot_restart_a_retired_route() {
-        let tunnel = Tunnel::from_raw_config(
-            &RawConfig {
-                rules: vec!["MATCH,DIRECT".into()],
-                ..RawConfig::default()
-            },
-            None,
-        )
-        .unwrap();
+        let tunnel = notes_tests::direct();
         let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = SocksAddr::from_socket_addr(backend.local_addr().unwrap());
         let (tx, _rx) = mpsc::channel(1);
@@ -1135,6 +1162,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(bytes, [2]);
+        let index = serde_json::to_value(tunnel.notes().unwrap().index()).unwrap();
+        assert_eq!(index["udp_drops"]["admission_rejected"], 1);
 
         let pause = tunnel.suspend_forwarding();
         tokio::time::timeout(Duration::from_secs(3), pause.wait())

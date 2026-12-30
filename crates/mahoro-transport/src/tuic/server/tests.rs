@@ -330,8 +330,6 @@ async fn v5_overflow_preserves_fifo_and_isolates_partial_packets_and_fragments()
     assert!(input.defragger.feed(first).is_none());
     fragment.frag_id = 1;
     slow.conn.deliver(slow.id, fragment.to_bytes().into());
-    let error = input.read(read, incomplete).await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     let second = input.read(read, incomplete).await.unwrap();
     assert_eq!(second, fragment);
     assert!(input.defragger.feed(second).is_none());
@@ -341,6 +339,39 @@ async fn v5_overflow_preserves_fifo_and_isolates_partial_packets_and_fragments()
         input.read(read, incomplete).await.unwrap(),
         packet(slow.id, 903)
     );
+}
+
+#[tokio::test]
+async fn v4_overflow_clears_partial_frame_even_if_read_is_cancelled_but_not_decode_errors() {
+    let (_server, dialed, _peer) = udp_pair(false).await;
+    let dial = dial_once(dialed);
+    let client = Handle::new(2);
+    let slow = association::<_, ()>(&client, &dial, 7_u32).await.unwrap();
+    let target = v4::Address::from_target("example.test", None, 53);
+    let packet = |n| v4::Packet::new(slow.id, target.clone(), vec![n]);
+    for n in 0..UDP_ASSOCIATION_QUEUE {
+        let mut bytes = packet(n as u8).to_bytes();
+        if n == UDP_ASSOCIATION_QUEUE - 1 {
+            bytes.push(v4::VERSION);
+        }
+        slow.conn.deliver(slow.id, bytes.into());
+    }
+    slow.conn.deliver(slow.id, packet(200).to_bytes().into());
+
+    let mut input = slow.input.lock().await;
+    let read = v4::Packet::decode;
+    let incomplete = v4::DecodeError::is_incomplete;
+    for n in 0..UDP_ASSOCIATION_QUEUE {
+        assert_eq!(input.read(read, incomplete).await.unwrap(), packet(n as u8));
+    }
+    tokio::task::yield_now().await;
+    assert!(input.read(read, incomplete).now_or_never().is_none());
+    let mut bytes = packet(201).to_bytes();
+    bytes.extend_from_slice(&v4::heartbeat());
+    slow.conn.deliver(slow.id, bytes.into());
+    assert_eq!(input.read(read, incomplete).await.unwrap(), packet(201));
+    let error = input.read(read, incomplete).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]
@@ -375,7 +406,7 @@ async fn v4_close_discards_queued_data_and_wakes_pending_receivers() {
 }
 
 #[tokio::test]
-async fn server_reports_one_overflow_per_gap_and_accepts_new_packets() {
+async fn server_overflow_preserves_fifo_and_accepts_new_packets() {
     let (_server, _dialed, peer) = udp_pair(false).await;
     let handler = Handler::<_, u32, ()>::new((), 1373);
     let target = SocksAddr::Domain("example.test".to_owned(), 53);
@@ -402,9 +433,15 @@ async fn server_reports_one_overflow_per_gap_and_accepts_new_packets() {
         assert_eq!(address, target);
     }
     assert!(deliver(904).is_none());
-    let error = assoc.recv_from().await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(assoc.recv_from().await.unwrap().0, 904_u16.to_be_bytes());
+    let pending = assoc.recv_from();
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    handler.dissociate(7);
+    assert_eq!(
+        pending.await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
 }
 
 #[tokio::test]
@@ -505,6 +542,170 @@ fn datagram_limits_match_reference_defaults_and_caps() {
     assert_eq!(datagram_limits(1500), (1373, 1400));
     assert_eq!(datagram_limits(1000), (1000, 1027));
     assert_eq!(datagram_limits(1373), (1373, 1400));
+}
+
+// Negotiate a fixed DATAGRAM payload limit in both directions. Quinn reserves
+// nine bytes for framing; the path MTU must not be the tighter constraint.
+async fn native_pair(
+    path: u32,
+    limit: usize,
+) -> (Endpoint, v5::client::Association, super::ServerAssociation) {
+    let (tls, mut config, _) = quic_configs();
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(1280)
+        .max_datagram_frame_size((path + 9).into());
+    let transport = Arc::new(transport);
+    config.transport_config(transport.clone());
+    let mut server = ServerConfig::with_crypto(tls);
+    server.transport_config(transport);
+    let endpoint = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let (dialed, peer) = client_pair(&endpoint, &config).await;
+    assert_eq!(dialed.connection.max_datagram_size(), Some(path as usize));
+    assert_eq!(peer.max_datagram_size(), Some(path as usize));
+
+    let uuid = Uuid::parse_str(TEST_UUID_STR).unwrap().into_bytes();
+    let client = v5::client::Client::new(
+        Arc::new(v5::client::ClientOptions {
+            uuid,
+            password: TEST_PASSWORD.to_owned(),
+            udp_relay_mode: UdpRelayMode::Native,
+            max_udp_relay_packet_size: limit,
+            max_open_streams: 32,
+        }),
+        true,
+    );
+    let client = client.associate(&dial_once(dialed)).await.unwrap();
+    let handler = v5::server::Handler::new(Arc::new(dual_options().users), limit);
+    let mut auth = peer.accept_uni().await.unwrap();
+    let mut version = [0];
+    auth.read_exact(&mut version).await.unwrap();
+    assert_eq!(version, [v5::VERSION]);
+    handler
+        .handle_uni_stream(&mut auth, &peer, &mpsc::channel(1).0)
+        .await;
+
+    // A header-only IPv4 datagram fits even on a path with no room for data.
+    client
+        .send_to(b"", "127.0.0.1:53".parse().unwrap())
+        .await
+        .unwrap();
+    let bytes = peer.read_datagram().await.unwrap();
+    let Some(Request::Udp(request)) = handler.handle_datagram_fast(&bytes, &peer) else {
+        panic!("expected a native v5 association");
+    };
+    let server = request.association;
+    assert!(server.recv_from().await.unwrap().0.is_empty());
+    (endpoint, client, server)
+}
+
+#[tokio::test]
+async fn v5_native_exact_fit_and_retry_in_both_directions() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // With a 1197-byte path, v1.19.36 subtracts 27 on retry, producing
+        // 1199-byte IPv6 datagrams and needlessly short IPv4 fragments.
+        for limit in [4, 1170, 1400] {
+            let (_endpoint, client, server) = native_pair(1197, limit).await;
+            for (target, header) in [("127.0.0.1:53", 17), ("[::1]:5353", 29)] {
+                let target = target.parse().unwrap();
+                let address = v5::Address::from_socket_addr(target);
+                let source = address.to_socks_addr().unwrap();
+                let size = limit.min(1197 - header);
+                for len in [size, size + 1, size * 2 + 1] {
+                    let payload = pattern(len, 0x35);
+                    assert_eq!(client.send_to(&payload, target).await.unwrap(), len);
+                    let mut defragger = v5::frag::Defragger::default();
+                    let count = len.div_ceil(size);
+                    for index in 0..count {
+                        let datagram = server.connection.read_datagram().await.unwrap();
+                        assert!(datagram.len() <= 1197);
+                        let (packet, used) = v5::Packet::decode(&datagram).unwrap();
+                        assert_eq!(used, datagram.len());
+                        assert_eq!(usize::from(packet.frag_total), count);
+                        assert_eq!(
+                            packet.data.len(),
+                            size.min(len - size * usize::from(packet.frag_id))
+                        );
+                        let result = defragger.feed(packet);
+                        if index + 1 == count {
+                            let delivered = result.unwrap();
+                            assert!(delivered.data == payload);
+                            assert_eq!(delivered.address, address);
+                        } else {
+                            assert!(result.is_none());
+                        }
+                    }
+                    let reply = pattern(len, 0x64);
+                    assert_eq!(server.send_to(&reply, &source).await.unwrap(), len);
+                    let (received, from) = client.recv_from().await.unwrap();
+                    assert!(received == reply);
+                    assert_eq!(from, address);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v5_native_invalid_sizes_emit_nothing_in_both_directions() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let v4 = "127.0.0.1:53";
+        let v6 = "[::1]:5353";
+        for (target, path, limit) in [
+            // Four data bytes per fragment from either configuration or TooLarge.
+            (v4, 1197, 4),
+            (v4, 21, 1170),
+            (v6, 33, 1170),
+            // Zero configured size, header only, or not even the whole header.
+            (v4, 1197, 0),
+            (v4, 17, 1170),
+            (v6, 29, 1170),
+            (v6, 28, 1170),
+        ] {
+            let (_endpoint, client, server) = native_pair(path, limit).await;
+            let target = target.parse().unwrap();
+            let source = v5::Address::from_socket_addr(target)
+                .to_socks_addr()
+                .unwrap();
+            let lengths: &[usize] = if limit == 4 || path == 21 || path == 33 {
+                &[256 * 4, 257 * 4]
+            } else {
+                &[1]
+            };
+            for &len in lengths {
+                let payload = pattern(len, 0x28);
+                let errors = [
+                    client.send_to(&payload, target).await.unwrap_err(),
+                    server.send_to(&payload, &source).await.unwrap_err(),
+                ];
+                for error in errors {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                    if len > 1 {
+                        assert!(error.to_string().contains(&(len / 4).to_string()));
+                    }
+                }
+            }
+            // A following datagram must be the first one seen at both peers.
+            let next = "127.0.0.1:54".parse().unwrap();
+            client.send_to(b"", next).await.unwrap();
+            let bytes = server.connection.read_datagram().await.unwrap();
+            let (packet, _) = v5::Packet::decode(&bytes).unwrap();
+            assert!(packet.data.is_empty());
+            assert_eq!(packet.address.socket_addr(), Some(next));
+            let address = v5::Address::from_socket_addr(next);
+            server
+                .send_to(b"", &address.to_socks_addr().unwrap())
+                .await
+                .unwrap();
+            let (reply, from) = client.recv_from().await.unwrap();
+            assert!(reply.is_empty());
+            assert_eq!(from, address);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

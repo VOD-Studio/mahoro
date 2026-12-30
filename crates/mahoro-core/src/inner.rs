@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use futures_util::FutureExt;
 use futures_util::future::{AbortHandle, abortable};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::notes::{Store, UdpDrop};
 use mahoro_dns::resolver::DnsResolver;
 #[cfg(feature = "embed")]
 use mahoro_dns::resolver::isolated_request;
@@ -26,7 +27,7 @@ use crate::config::split_tunnel_address;
 #[cfg(feature = "embed")]
 use crate::dial_retry::DialRetry;
 use crate::tunnel::{ForwardingStatus, Tunnel};
-use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
+use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime, UdpWriteBack};
 use crate::udp_dispatch::{UdpAssociationId, UdpDispatchKey, UdpDispatcher};
 
 fn metadata(network: Network, host: &str, port: u16, proxy: &str) -> Metadata {
@@ -425,6 +426,7 @@ pub struct DatagramSender<R> {
     resolver: Arc<DnsResolver>,
     dispatcher: Arc<UdpDispatcher>,
     forwarding: Arc<ForwardingStatus>,
+    notes: Option<Arc<Store>>,
     key: UdpDispatchKey,
 }
 
@@ -432,15 +434,18 @@ impl<R: Send + 'static> DatagramSender<R> {
     /// Enqueues an outbound datagram. A full queue drops the datagram, like a UDP socket.
     pub fn send(&self, target: &SocksAddr, payload: Vec<u8>, reply: R) -> io::Result<()> {
         if matches!(target, SocksAddr::Domain(domain, _) if domain.len() > u8::MAX as usize) {
+            UdpDrop::InvalidTarget.record(self.notes.as_ref());
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid UDP target address",
             ));
         }
         if self.packets.is_closed() {
+            UdpDrop::SessionClosed.record(self.notes.as_ref());
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        self.dispatcher.dispatch(self.key, || {
+        let admitted = self.dispatcher.dispatch(self.key, || {
+            let notes = self.notes.clone();
             let packets = self.packets.clone();
             let forwarding = self.forwarding.clone();
             let packet = UdpPacket {
@@ -452,11 +457,20 @@ impl<R: Send + 'static> DatagramSender<R> {
                 resolver: self.resolver.clone(),
             };
             move || {
-                if forwarding.allows(InboundType::Inner) {
-                    let _ = packets.try_send(packet);
+                if !forwarding.allows(InboundType::Inner) {
+                    UdpDrop::AdmissionRejected.record(notes.as_ref());
+                } else if let Err(error) = packets.try_send(packet) {
+                    match error {
+                        mpsc::error::TrySendError::Full(_) => UdpDrop::SessionFull,
+                        mpsc::error::TrySendError::Closed(_) => UdpDrop::SessionClosed,
+                    }
+                    .record(notes.as_ref());
                 }
             }
         });
+        if !admitted {
+            UdpDrop::DispatchRejected.record(self.notes.as_ref());
+        }
         Ok(())
     }
 }
@@ -489,6 +503,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
     let resolver = tunnel.resolver().clone();
     let dispatcher = tunnel.udp_dispatcher().clone();
     let forwarding = tunnel.shared_forwarding_status();
+    let notes = tunnel.notes().cloned();
     let tunnel = tunnel.clone();
     let proxy = proxy.to_owned();
     let worker = tokio::spawn(async move {
@@ -504,15 +519,16 @@ pub fn connect_udp<R: Clone + Send + 'static>(
                 }
             };
             let _ = tunnel
-                .handle_udp(
+                .handle_udp_borrowed(
                     metadata,
                     first,
                     &mut inbound,
                     UdpSessionLifetime::Ingress,
                     on_upload,
                     |reply, source, data| {
-                        let result = match write_back.try_send((reply, source, data)) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                        let result = match write_back.try_send((reply, source, data.into_owned())) {
+                            Ok(()) => Ok(UdpWriteBack::Accepted),
+                            Err(mpsc::error::TrySendError::Full(_)) => Ok(UdpWriteBack::QueueFull),
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 Err(io::ErrorKind::BrokenPipe.into())
                             }
@@ -529,6 +545,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
             resolver,
             dispatcher,
             forwarding,
+            notes,
             key: UdpDispatchKey::Association(UdpAssociationId::new()),
         },
         DatagramReceiver { replies, worker },

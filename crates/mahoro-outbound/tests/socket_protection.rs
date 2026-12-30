@@ -83,6 +83,42 @@ async fn denied_underlay_never_reaches_the_peer() -> io::Result<()> {
         seen.lock().unwrap().clear();
     }
 
+    let datagram = Metadata {
+        network: Network::Udp,
+        ..target
+    };
+    for (kind, peer, keys, expected) in [
+        (
+            "ss",
+            udp.local_addr()?,
+            "password: fixture\ncipher: none",
+            Type::DGRAM,
+        ),
+        (
+            "snell",
+            tcp.local_addr()?,
+            "psk: fixture\nversion: 3",
+            Type::STREAM,
+        ),
+    ] {
+        let config = mahoro_common::yaml::from_str(&format!(
+            "name: test\ntype: {kind}\nserver: {}\nport: {}\nudp: true\nip-version: ipv4\n\
+             interface-name: unbound0\nrouting-mark: 23\n{keys}",
+            peer.ip(),
+            peer.port()
+        ))
+        .unwrap();
+        let adapter = parse_proxy(&config).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            adapter.dial_datagram(&datagram, &context),
+        )
+        .await?;
+        assert!(result.is_err(), "{kind} ignored underlay denial");
+        assert_eq!(*seen.lock().unwrap(), [expected], "{kind}");
+        seen.lock().unwrap().clear();
+    }
+
     #[cfg(all(
         feature = "proto-faketcp",
         any(target_os = "linux", target_os = "android")

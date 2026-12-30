@@ -20,7 +20,46 @@ use mahoro_transport::ws::WsOptions;
 
 use super::transport::ShadowTlsClient;
 use super::{ClientKeyFiles, JlsTransport, StreamNetwork, TlsLayer, TlsPlugin, ech, stream_alpn};
-use crate::adapter::ProxyType;
+use crate::adapter::{DirectIpPreference, ProxyType};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct NetworkOptions {
+    pub(super) interface: Option<String>,
+    pub(super) routing_mark: Option<u32>,
+    pub(super) ip_preference: DirectIpPreference,
+}
+
+impl NetworkOptions {
+    pub(super) fn decode(decoder: &StructureDecoder<'_>) -> Result<Self, String> {
+        let string = |key| {
+            decoder
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        Ok(Self {
+            interface: string("interface-name")?.filter(|value| !value.is_empty()),
+            routing_mark: decoder
+                .get_i64_opt("routing-mark")
+                .map_err(|error| error.to_string())?
+                .map(|mark| mark as u32)
+                .filter(|mark| *mark != 0),
+            ip_preference: DirectIpPreference::from_config(
+                &string("ip-version")?.unwrap_or_default(),
+            ),
+        })
+    }
+
+    pub(super) fn has_socket_options(&self) -> bool {
+        self.interface.is_some() || self.routing_mark.is_some()
+    }
+
+    pub(super) fn apply(&self, options: &mut mahoro_net::dialer::DialOptions) {
+        if self.interface.is_some() {
+            options.interface_name.clone_from(&self.interface);
+        }
+        options.routing_mark = self.routing_mark.or(options.routing_mark);
+    }
+}
 
 pub(super) fn get_str(map: &IndexMap<String, DynValue>, key: &str) -> Option<String> {
     match map.get(key)? {

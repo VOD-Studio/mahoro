@@ -190,7 +190,6 @@ impl Association {
     }
 
     /// Returns the next whole packet's payload and source address.
-    /// `WouldBlock` marks packet loss after the association's receive queue filled.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, Address)> {
         let mut input = self.state.input.lock().await;
         loop {

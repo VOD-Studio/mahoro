@@ -16,7 +16,7 @@ use mahoro_transport::ws::{WsOptions, connect_ws};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target, with_remote_ip,
+    ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 use super::{
@@ -279,11 +279,14 @@ impl ProxyAdapter for GostRelay {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_direct_udp_target(&ctx.resolver, metadata, self.preference)
-                .await
-                .map_err(|error| {
-                    io::Error::new(error.kind(), format!("can't resolve ip: {error}"))
-                })?;
+            let resolution = UdpResolution::Main(self.preference);
+            let destination =
+                resolution
+                    .resolve(&ctx.resolver, metadata)
+                    .await
+                    .map_err(|error| {
+                        io::Error::new(error.kind(), format!("can't resolve ip: {error}"))
+                    })?;
             let stream = self
                 .connect(&SocksAddr::from_socket_addr(destination), true, ctx)
                 .await
@@ -292,7 +295,7 @@ impl ProxyAdapter for GostRelay {
                 self,
                 Box::new(Datagrams::new(stream, destination)),
                 destination,
-                Some(self.preference),
+                resolution,
                 self.server.clone(),
             ))
         })

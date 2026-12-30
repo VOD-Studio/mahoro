@@ -230,7 +230,7 @@ impl ProxyAdapter for FixedPeerAdapter {
                 socket: Box::new(LoopbackDatagram { socket, target }),
                 destination: target,
                 destination_is_resolved: true,
-                direct_ip_preference: None,
+                resolution: Default::default(),
                 chain: vec![self.name.clone()],
                 provider_chain: vec![String::new()],
                 remote_destination: target.to_string(),

@@ -43,8 +43,15 @@ impl Default for TunFdOptions {
     }
 }
 
+/// 单次挂载的设备级 I/O 计数，包含普通转发与 TCP 回环，不表示单个连接或对端的收发结果。
 pub struct TunHealthCounters {
     reads: AtomicU64,
+    read_eofs: AtomicU64,
+    read_errors: AtomicU64,
+    writes: AtomicU64,
+    short_writes: AtomicU64,
+    write_errors: AtomicU64,
+    write_would_block: AtomicU64,
     window: Duration,
     on_write_failure: Box<dyn Fn() + Send + Sync>,
 }
@@ -55,6 +62,12 @@ impl TunHealthCounters {
     pub fn new(window: Duration, on_write_failure: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             reads: AtomicU64::new(0),
+            read_eofs: AtomicU64::new(0),
+            read_errors: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            short_writes: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            write_would_block: AtomicU64::new(0),
             window,
             on_write_failure: Box::new(on_write_failure),
         }
@@ -63,6 +76,36 @@ impl TunHealthCounters {
     /// 已从系统队列取出的非空 IP 包数，包含回环包，不以协议栈是否接纳为准。
     pub fn read_packets(&self) -> u64 {
         self.reads.load(Ordering::Relaxed)
+    }
+
+    /// 读到 EOF 而终止驱动的次数，无需等到关闭设备即可读取。
+    pub fn read_eofs(&self) -> u64 {
+        self.read_eofs.load(Ordering::Relaxed)
+    }
+
+    /// 等待读就绪或读取失败而终止驱动的次数，不含 EOF。
+    pub fn read_errors(&self) -> u64 {
+        self.read_errors.load(Ordering::Relaxed)
+    }
+
+    /// 一次写入系统队列的完整 IP 包数。
+    pub fn write_packets(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    /// 短写后丢弃的包数，不重发剩余部分。
+    pub fn short_writes(&self) -> u64 {
+        self.short_writes.load(Ordering::Relaxed)
+    }
+
+    /// 写入报错后丢弃的包数，不含短写和背压。
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors.load(Ordering::Relaxed)
+    }
+
+    /// 写入返回 EAGAIN 的次数；包仍在队列中，同一个包可多次遇到背压。
+    pub fn write_would_block(&self) -> u64 {
+        self.write_would_block.load(Ordering::Relaxed)
     }
 }
 
@@ -159,19 +202,28 @@ impl Read for Reader<'_> {
         port: &Port,
         clock: &Clock,
     ) -> Poll<io::Result<usize>> {
-        let len = loop {
-            let mut ready = ready!(self.fd.poll_read_ready(cx))?;
+        let result = loop {
+            let mut ready = match ready!(self.fd.poll_read_ready(cx)) {
+                Ok(ready) => ready,
+                Err(error) => break Err(error),
+            };
             if let Ok(result) = ready.try_io(|fd| {
                 retry_on_intr(|| read(fd.get_ref(), self.buffer.spare())).map_err(Into::into)
             }) {
-                break result?;
+                break result;
             }
         };
+        if let Some(health) = self.health {
+            let counter = match result {
+                Ok(0) => &health.read_eofs,
+                Ok(_) => &health.reads,
+                Err(_) => &health.read_errors,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        let len = result?;
         if len == 0 {
             return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        if let Some(health) = self.health {
-            health.reads.fetch_add(1, Ordering::Relaxed);
         }
         let memory = self.buffer.capacity();
         let packet = &mut self.buffer.spare()[..len];
@@ -215,22 +267,32 @@ impl Writer<'_> {
     // 每次 writev 对应一个包；短写不能把剩余字节当作另一个 IP 包重发。
     // 仅背压需要保留包，其他失败按丢包处理，否则 drive 会在首次写错时退出。
     fn send(&mut self, pieces: &[IoSlice<'_>], len: usize) -> bool {
-        match retry_on_intr(|| writev(self.fd.get_ref(), pieces)) {
-            Err(Errno::AGAIN) => return false,
-            Ok(n) if n == len => self.first_failure = None,
-            _ => {
-                if let Some(health) = self.health {
-                    let now = Instant::now();
-                    let first = self.first_failure.get_or_insert(now);
-                    let elapsed = now.duration_since(*first);
-                    if !health.window.is_zero() && elapsed > health.window.saturating_mul(2) {
-                        *first = now;
-                    } else if elapsed >= health.window {
-                        self.first_failure = None;
-                        (health.on_write_failure)();
-                    }
-                }
+        let result = retry_on_intr(|| writev(self.fd.get_ref(), pieces));
+        let Some(health) = self.health else {
+            return result != Err(Errno::AGAIN);
+        };
+        let dropped = match result {
+            Err(Errno::AGAIN) => {
+                health.write_would_block.fetch_add(1, Ordering::Relaxed);
+                return false;
             }
+            Ok(n) if n == len => {
+                health.writes.fetch_add(1, Ordering::Relaxed);
+                self.first_failure = None;
+                return true;
+            }
+            Ok(_) => &health.short_writes,
+            Err(_) => &health.write_errors,
+        };
+        dropped.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let first = self.first_failure.get_or_insert(now);
+        let elapsed = now.duration_since(*first);
+        if !health.window.is_zero() && elapsed > health.window.saturating_mul(2) {
+            *first = now;
+        } else if elapsed >= health.window {
+            self.first_failure = None;
+            (health.on_write_failure)();
         }
         true
     }
@@ -278,5 +340,42 @@ impl Write for Writer<'_> {
             self.pending.push_back(bytes.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn short_write_drops_the_packet_and_signals_failure_without_retrying() {
+        // 空的非阻塞管道只接纳前缀。重复引用同一块内存即可超过默认管道容量。
+        let (mut reader, pipe) = io::pipe().unwrap();
+        let queue = register(pipe.into()).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let health = TunHealthCounters::new(Duration::ZERO, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut writer = Writer {
+            fd: &queue,
+            health: Some(&health),
+            first_failure: None,
+            reflected: None,
+            pending: VecDeque::new(),
+        };
+        let chunk = [0; 4096];
+        let pieces = [IoSlice::new(&chunk); 1024];
+        let len = pieces.len() * chunk.len();
+        assert!(writer.send(&pieces, len));
+        assert!(writer.pending.is_empty());
+        drop(queue);
+        let written = io::copy(&mut reader, &mut io::sink()).unwrap();
+        assert!(written > 0 && written < len as u64);
+        assert_eq!(health.short_writes(), 1);
+        assert_eq!(health.write_packets(), 0);
+        assert_eq!(health.write_errors(), 0);
+        assert_eq!(health.write_would_block(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
