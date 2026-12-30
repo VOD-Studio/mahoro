@@ -1511,12 +1511,27 @@ const SUPPORTED_RULE_KINDS: &[&str] = &[
     "IP-CIDR6",
     "SRC-IP-CIDR",
     "IP-ASN",
+    "SRC-IP-ASN",
+    "IP-SUFFIX",
+    "SRC-IP-SUFFIX",
     "GEOIP",
+    "SRC-GEOIP",
     "DST-PORT",
     "SRC-PORT",
     "IN-PORT",
+    "IN-NAME",
+    "IN-USER",
+    "IN-TYPE",
+    "DSCP",
+    "UID",
     "PROCESS-NAME",
     "PROCESS-PATH",
+    "PROCESS-NAME-REGEX",
+    "PROCESS-PATH-REGEX",
+    "PROCESS-NAME-WILDCARD",
+    "PROCESS-PATH-WILDCARD",
+    "REMATCH-NAME",
+    "RULE-SET",
     "NETWORK",
     "AND",
     "OR",
@@ -1569,7 +1584,7 @@ fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str, rewrite
             out.warn(line_no, trimmed, "malformed URL-REGEX [Rule] entry");
             return;
         }
-        let pattern = unquote(&fields[1]);
+        let pattern = unquote(fields[1]);
         let action = fields[2].trim().to_ascii_lowercase();
         if !is_reject_action(&action) {
             out.warn(
@@ -1601,7 +1616,7 @@ fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str, rewrite
 
     // Handle `MATCH,<target>` separately (no payload).
     if raw_kind == "MATCH" {
-        let target = normalize_l4_rule_target(&fields[1]);
+        let target = normalize_l4_rule_target(fields[1]);
         out.rules.push(format!("MATCH,{target}"));
         return;
     }
@@ -1611,14 +1626,26 @@ fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str, rewrite
         return;
     }
 
-    let payload = fields[1].trim();
-    let target = normalize_l4_rule_target(&fields[2]);
-    let flags: Vec<&str> = fields[3..]
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|f| !f.is_empty() && !is_surge_only_rule_flag(f))
-        .collect();
+    // Native logic accepts both ((a),(b)) and (a),(b). The action follows
+    // the entire group, not necessarily the first comma-delimited clause.
+    if matches!(raw_kind.as_str(), "AND" | "OR" | "NOT") {
+        let parts = without_logic_flags(&fields[1..]);
+        let Some((target, clauses)) = parts.split_last() else {
+            out.warn(line_no, trimmed, "missing logic rule target");
+            return;
+        };
+        match normalize_logic_payload(&raw_kind, clauses) {
+            Ok(payload) => {
+                let target = normalize_l4_rule_target(target);
+                out.rules.push(format!("{raw_kind},{payload},{target}"));
+            }
+            Err(reason) => out.warn(line_no, trimmed, reason),
+        }
+        return;
+    }
+
+    let payload = fields[1];
+    let target = normalize_l4_rule_target(fields[2]);
 
     // Translate Surge `PROTOCOL` rules (`UDP`/`TCP` -> `NETWORK`, `QUIC` -> `AND(UDP,443)`).
     if raw_kind == "PROTOCOL" {
@@ -1658,44 +1685,39 @@ fn parse_rule_line(out: &mut CompiledModule, line_no: usize, line: &str, rewrite
         return;
     }
 
-    // Recursively normalize compound logic rules (`AND`, `OR`, `NOT`), stripping Surge-only
-    // options and translating `DEST-PORT` / `PROTOCOL` predicates while warning cleanly on
-    // L7-only predicates (`URL-REGEX`, `USER-AGENT`) that L4 rule matching cannot evaluate.
-    if matches!(kind, "AND" | "OR" | "NOT") {
-        match normalize_logic_payload(kind, payload) {
-            Ok(normalized_payload) => {
-                out.rules
-                    .push(format!("{kind},{normalized_payload},{target}"));
-            }
-            Err(reason) => {
-                out.warn(line_no, trimmed, reason);
-            }
-        }
-        return;
-    }
-
     let norm_payload = normalize_rule_payload(kind, payload);
     let mut normalized = format!("{kind},{norm_payload},{target}");
-    for flag in flags {
+    for flag in fields[3..]
+        .iter()
+        .filter(|f| !f.is_empty() && !is_surge_only_rule_flag(f))
+    {
         normalized.push(',');
         normalized.push_str(flag);
     }
     out.rules.push(normalized);
 }
 
-fn normalize_logic_payload(parent_kind: &str, payload: &str) -> Result<String, String> {
-    let trimmed = payload.trim();
-    let inner = trimmed
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .ok_or_else(|| format!("malformed {parent_kind} rule payload {trimmed:?}"))?
-        .trim();
+fn without_logic_flags<'a>(mut fields: &'a [&'a str]) -> &'a [&'a str] {
+    while let Some((last, rest)) = fields.split_last()
+        && (last.is_empty() || is_surge_only_rule_flag(last))
+    {
+        fields = rest;
+    }
+    fields
+}
 
-    // `NOT,(DOMAIN,example.com)` -> accept single-wrapped child and normalize to `((...))`.
-    let raw_clauses = if !inner.starts_with('(') {
-        vec![format!("({inner})")]
+fn normalize_logic_payload(parent_kind: &str, clauses: &[&str]) -> Result<String, String> {
+    // Unwrap only a pair enclosing the whole group. A single (DOMAIN,x)
+    // is already one complete child, including in NOT rules.
+    let inner_clauses;
+    let raw_clauses = if let [single] = clauses
+        && let Some(inner) = single.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        && inner.trim_start().starts_with('(')
+    {
+        inner_clauses = split_rule_top_level(inner);
+        &inner_clauses[..]
     } else {
-        split_rule_top_level(inner)
+        clauses
     };
     if raw_clauses.is_empty() {
         return Err(format!("empty {parent_kind} rule payload"));
@@ -1744,7 +1766,7 @@ fn normalize_logic_payload(parent_kind: &str, payload: &str) -> Result<String, S
             raw_sub_kind.as_str()
         };
         if matches!(sub_kind, "AND" | "OR" | "NOT") {
-            let nested = normalize_logic_payload(sub_kind, &sub_fields[1])?;
+            let nested = normalize_logic_payload(sub_kind, without_logic_flags(&sub_fields[1..]))?;
             normalized_clauses.push(format!("({sub_kind},{nested})"));
             continue;
         }
@@ -1753,12 +1775,10 @@ fn normalize_logic_payload(parent_kind: &str, payload: &str) -> Result<String, S
                 "unsupported {parent_kind} predicate type {sub_kind:?}"
             ));
         }
-        let norm_sub_payload = normalize_rule_payload(sub_kind, &sub_fields[1]);
+        let norm_sub_payload = normalize_rule_payload(sub_kind, sub_fields[1]);
         let mut rebuilt = format!("({sub_kind},{norm_sub_payload}");
         for flag in sub_fields[2..]
             .iter()
-            .map(String::as_str)
-            .map(str::trim)
             .filter(|f| !f.is_empty() && !is_surge_only_rule_flag(f))
         {
             rebuilt.push(',');
@@ -1771,53 +1791,36 @@ fn normalize_logic_payload(parent_kind: &str, payload: &str) -> Result<String, S
     Ok(format!("({})", normalized_clauses.join(",")))
 }
 
-fn split_rule_top_level(input: &str) -> Vec<String> {
+fn split_rule_top_level(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let mut start = 0;
     let mut paren_depth = 0usize;
-    let mut quote: Option<char> = None;
+    let mut quote = None;
     let mut escape = false;
-
-    for ch in input.chars() {
+    for (idx, ch) in input.char_indices() {
         if escape {
-            cur.push(ch);
             escape = false;
-            continue;
-        }
-        if ch == '\\' && quote.is_some() {
-            cur.push(ch);
-            escape = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
+        } else if let Some(q) = quote {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == q {
                 quote = None;
             }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                cur.push(ch);
+        } else {
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                ',' if paren_depth == 0 => {
+                    out.push(input[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
             }
-            '(' => {
-                paren_depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if paren_depth == 0 => {
-                out.push(cur.trim().to_owned());
-                cur.clear();
-            }
-            _ => cur.push(ch),
         }
     }
-    if !cur.trim().is_empty() || !out.is_empty() {
-        out.push(cur.trim().to_owned());
+    if start != 0 || !input.trim().is_empty() {
+        out.push(input[start..].trim());
     }
     out
 }

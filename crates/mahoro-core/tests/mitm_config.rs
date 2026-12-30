@@ -518,6 +518,61 @@ scripts:
 
 #[cfg(feature = "mitm-script")]
 #[test]
+fn module_logic_preserves_sibling_groups_targets_and_native_predicates() {
+    use mahoro_common::metadata::Metadata;
+    use mahoro_rules::rule::{RuleMatchHelper, parser::parse_rule_line};
+    use mahoro_script::module::compile_module;
+
+    let module = compile_module(
+        "routing",
+        Some("routing.sgmodule"),
+        r#"[Rule]
+OR,(DOMAIN,a),(DOMAIN,b),REJECT
+AND,((IN-NAME,office),(DOMAIN,ads.test)),REJECT
+AND,(IN-USER,alice),(OR,(DOMAIN,a),(DOMAIN,b),extended-matching),REJECT-NO-DROP,pre-matching
+NOT,(IN-NAME,office),DIRECT
+AND,((DOMAIN,ads.test),(USER-AGENT,*demo*)),REJECT
+"#,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(module.warnings.len(), 1);
+    assert!(module.warnings[0].directive.contains("USER-AGENT"));
+    let rules: Vec<_> = module
+        .rules
+        .iter()
+        .map(|line| parse_rule_line(line, None).unwrap())
+        .collect();
+    let route = |index: usize, host: &str, inbound: &str, user: &str| {
+        let mut metadata = Metadata {
+            host: host.into(),
+            in_name: inbound.into(),
+            in_user: user.into(),
+            ..Default::default()
+        };
+        let (matched, target) =
+            rules[index].matches(&mut metadata, &mut RuleMatchHelper::default());
+        matched.then_some(target)
+    };
+    for host in ["a", "b"] {
+        assert_eq!(route(0, host, "", "").as_deref(), Some("REJECT"));
+        assert_eq!(route(2, host, "", "alice").as_deref(), Some("REJECT"));
+    }
+    assert_eq!(route(0, "c", "", ""), None);
+    assert_eq!(
+        route(1, "ads.test", "office", "").as_deref(),
+        Some("REJECT")
+    );
+    assert_eq!(route(1, "ads.test", "home", ""), None);
+    assert_eq!(route(1, "other.test", "office", ""), None);
+    assert_eq!(route(2, "a", "", "bob"), None);
+    assert_eq!(route(3, "a", "office", ""), None);
+    assert_eq!(route(3, "a", "home", "").as_deref(), Some("DIRECT"));
+}
+
+#[cfg(feature = "mitm-script")]
+#[test]
 fn validates_shadowrocket_srmodule_jq_and_unicode_modules_without_id_collisions() {
     use mahoro_core::config::{
         compile_mitm_rules, compiled_module_to_raw_map_locals, compiled_module_to_raw_rewrites,
