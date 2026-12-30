@@ -1267,7 +1267,7 @@ impl EvalBudget {
     }
 }
 
-fn push_bounded(out: &mut Vec<Value>, val: Value) -> Result<(), String> {
+fn push_bounded<T>(out: &mut Vec<T>, val: T) -> Result<(), String> {
     if out.len() >= MAX_STREAM_OUTPUTS {
         return Err("jq output stream limit exceeded".to_owned());
     }
@@ -1420,7 +1420,7 @@ fn eval_inner(
             for t in &targets {
                 for idx in &indices {
                     match index_value(t, idx) {
-                        Ok(v) => push_bounded(&mut out, v)?,
+                        Ok(v) => push_bounded(&mut out, v.clone())?,
                         Err(_) if *optional => {}
                         Err(e) => return Err(e),
                     }
@@ -1925,17 +1925,14 @@ fn jq_mod(a: &Value, b: &Value) -> Result<Value, String> {
     }
 }
 
-fn index_value(target: &Value, idx: &Value) -> Result<Value, String> {
+fn index_value<'a>(target: &'a Value, idx: &Value) -> Result<&'a Value, String> {
     match (target, idx) {
-        (Value::Null, _) => Ok(Value::Null),
-        (Value::Object(map), Value::String(k)) => Ok(map.get(k).cloned().unwrap_or(Value::Null)),
-        (Value::Array(arr), Value::Number(n)) => {
-            let Some(i) = n.as_i64() else {
-                return Ok(Value::Null);
-            };
-            let pos = resolve_array_index(arr.len(), i);
-            Ok(pos.and_then(|p| arr.get(p)).cloned().unwrap_or(Value::Null))
-        }
+        (Value::Null, _) => Ok(&Value::Null),
+        (Value::Object(map), Value::String(k)) => Ok(map.get(k).unwrap_or(&Value::Null)),
+        (Value::Array(arr), Value::Number(n)) => Ok(n
+            .as_i64()
+            .and_then(|i| resolve_array_index(arr.len(), i))
+            .map_or(&Value::Null, |pos| &arr[pos])),
         _ => Err(format!(
             "cannot index {} with {}",
             jq_type_name(target),
@@ -2010,267 +2007,183 @@ fn eval_assign(
     env: &Env,
     budget: &mut EvalBudget,
 ) -> Result<Vec<Value>, String> {
-    match op {
-        AssignOp::Update => {
-            let updated = update_path(
-                input.clone(),
-                path_expr,
-                input,
-                env,
-                budget,
-                &mut |cur, b| eval(value_expr, &cur, env, b).map(|v| v.into_iter().next()),
-            )?;
-            Ok(updated.into_iter().collect())
-        }
-        AssignOp::Set => {
-            let rhs_vals = eval(value_expr, input, env, budget)?;
-            if rhs_vals.is_empty() {
-                let updated =
-                    update_path(input.clone(), path_expr, input, env, budget, &mut |_, _| {
-                        Ok(None)
-                    })?;
-                return Ok(updated.into_iter().collect());
-            }
-            let mut out = Vec::with_capacity(rhs_vals.len());
-            for rhs in rhs_vals {
-                let updated =
-                    update_path(input.clone(), path_expr, input, env, budget, &mut |_, _| {
-                        Ok(Some(rhs.clone()))
-                    })?;
-                if let Some(v) = updated {
-                    push_bounded(&mut out, v)?;
-                }
-            }
-            Ok(out)
-        }
-        AssignOp::Add
-        | AssignOp::Sub
-        | AssignOp::Mul
-        | AssignOp::Div
-        | AssignOp::Mod
-        | AssignOp::Alt => {
-            let rhs_vals = eval(value_expr, input, env, budget)?;
-            let mut out = Vec::new();
-            for rhs in rhs_vals {
-                let updated = update_path(
-                    input.clone(),
-                    path_expr,
-                    input,
-                    env,
-                    budget,
-                    &mut |cur, _| {
-                        let next = match op {
-                            AssignOp::Add => jq_add(&cur, &rhs)?,
-                            AssignOp::Sub => jq_sub(&cur, &rhs)?,
-                            AssignOp::Mul => jq_mul(&cur, &rhs)?,
-                            AssignOp::Div => jq_div(&cur, &rhs)?,
-                            AssignOp::Mod => jq_mod(&cur, &rhs)?,
-                            AssignOp::Alt => {
-                                if is_truthy(&cur) {
-                                    cur
-                                } else {
-                                    rhs.clone()
-                                }
-                            }
-                            AssignOp::Set | AssignOp::Update => unreachable!(),
-                        };
-                        Ok(Some(next))
-                    },
-                )?;
-                if let Some(v) = updated {
-                    push_bounded(&mut out, v)?;
-                }
-            }
-            Ok(out)
-        }
+    if matches!(op, AssignOp::Update) {
+        let updated = update_path(input, path_expr, env, budget, &mut |cur, b| {
+            eval(value_expr, cur, env, b).map(|v| v.into_iter().next())
+        })?;
+        return Ok(vec![updated]);
     }
+
+    let rhs_vals = eval(value_expr, input, env, budget)?;
+    let mut out = Vec::with_capacity(rhs_vals.len());
+    for rhs in rhs_vals {
+        let updated = update_path(input, path_expr, env, budget, &mut |cur, _| {
+            let next = match op {
+                AssignOp::Set => rhs.clone(),
+                AssignOp::Add => jq_add(cur, &rhs)?,
+                AssignOp::Sub => jq_sub(cur, &rhs)?,
+                AssignOp::Mul => jq_mul(cur, &rhs)?,
+                AssignOp::Div => jq_div(cur, &rhs)?,
+                AssignOp::Mod => jq_mod(cur, &rhs)?,
+                AssignOp::Alt if is_truthy(cur) => cur.clone(),
+                AssignOp::Alt => rhs.clone(),
+                AssignOp::Update => unreachable!(),
+            };
+            Ok(Some(next))
+        })?;
+        push_bounded(&mut out, updated)?;
+    }
+    Ok(out)
 }
 
-type PathTransform<'a> = &'a mut dyn FnMut(Value, &mut EvalBudget) -> Result<Option<Value>, String>;
+type PathTransform<'a> =
+    &'a mut dyn FnMut(&Value, &mut EvalBudget) -> Result<Option<Value>, String>;
 
 fn update_path(
-    current: Value,
-    path_expr: &Expr,
-    root: &Value,
+    input: &Value,
+    expr: &Expr,
     env: &Env,
     budget: &mut EvalBudget,
     transform: PathTransform<'_>,
-) -> Result<Option<Value>, String> {
-    budget.tick()?;
-    budget.enter()?;
-    let res = update_path_inner(current, path_expr, root, env, budget, transform);
-    budget.leave();
-    res
+) -> Result<Value, String> {
+    // Select against the original input. Only actual writes create intermediate
+    // containers, and deletes must not shift the indices of later selections.
+    let mut updated = input.clone();
+    let mut removed = Vec::new();
+    let mut count = 0;
+    visit_paths(
+        input,
+        expr,
+        env,
+        budget,
+        &mut Vec::new(),
+        &mut |_, path, b| {
+            count += 1;
+            if count > MAX_STREAM_OUTPUTS {
+                return Err("jq output stream limit exceeded".to_owned());
+            }
+            match transform(get_path(&updated, path)?, b)? {
+                Some(value) => set_path(&mut updated, path, value, 0)?,
+                None => removed.push(path.clone()),
+            }
+            Ok(())
+        },
+    )?;
+    del_paths(&mut updated, &mut removed)?;
+    Ok(updated)
 }
 
-fn update_path_inner(
-    current: Value,
-    path_expr: &Expr,
-    root: &Value,
+type PathVisitor<'a> =
+    &'a mut dyn FnMut(&Value, &mut Vec<Value>, &mut EvalBudget) -> Result<(), String>;
+
+fn visit_paths(
+    input: &Value,
+    expr: &Expr,
     env: &Env,
     budget: &mut EvalBudget,
-    transform: PathTransform<'_>,
-) -> Result<Option<Value>, String> {
-    match path_expr {
-        Expr::Identity => transform(current, budget),
+    path: &mut Vec<Value>,
+    visit: PathVisitor<'_>,
+) -> Result<(), String> {
+    budget.tick()?;
+    budget.enter()?;
+    let depth = path.len();
+    let result = visit_paths_inner(input, expr, env, budget, path, visit);
+    path.truncate(depth);
+    budget.leave();
+    result
+}
+
+fn visit_paths_inner(
+    input: &Value,
+    expr: &Expr,
+    env: &Env,
+    budget: &mut EvalBudget,
+    path: &mut Vec<Value>,
+    visit: PathVisitor<'_>,
+) -> Result<(), String> {
+    match expr {
+        Expr::Identity => visit(input, path, budget),
         Expr::Optional(inner) => {
-            match update_path(current.clone(), inner, root, env, budget, transform) {
-                Ok(v) => Ok(v),
-                Err(_) => Ok(Some(current)),
-            }
+            let _ = visit_paths(input, inner, env, budget, path, visit);
+            Ok(())
         }
         Expr::Comma(lhs, rhs) => {
-            let after_lhs = match update_path(current, lhs, root, env, budget, transform)? {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            update_path(after_lhs, rhs, root, env, budget, transform)
+            visit_paths(input, lhs, env, budget, path, visit)?;
+            visit_paths(input, rhs, env, budget, path, visit)
         }
-        Expr::Pipe(lhs, rhs) => update_path(current, lhs, root, env, budget, &mut |sub, b| {
-            update_path(sub, rhs, root, env, b, transform)
+        Expr::Pipe(lhs, rhs) => visit_paths(input, lhs, env, budget, path, &mut |sub, path, b| {
+            visit_paths(sub, rhs, env, b, path, visit)
         }),
         Expr::Call { name, args } if name == "select" && args.len() == 1 => {
-            let cond = eval(&args[0], &current, env, budget)?
-                .into_iter()
-                .next()
-                .is_some_and(|v| is_truthy(&v));
-            if cond {
-                transform(current, budget)
-            } else {
-                Ok(Some(current))
+            if eval(&args[0], input, env, budget)?.iter().any(is_truthy) {
+                visit(input, path, budget)?;
             }
+            Ok(())
         }
         Expr::Field {
             target,
             name,
             optional,
-        } => update_path(
-            current,
-            target,
-            root,
-            env,
-            budget,
-            &mut |sub, b| match sub {
-                Value::Object(mut map) => {
-                    let existing = map.get(name).cloned().unwrap_or(Value::Null);
-                    match transform(existing, b)? {
-                        Some(v) => {
-                            map.insert(name.clone(), v);
-                        }
-                        None => {
-                            map.remove(name);
-                        }
-                    }
-                    Ok(Some(Value::Object(map)))
+        } => visit_paths(input, target, env, budget, path, &mut |sub, path, b| {
+            let child = match sub {
+                Value::Object(map) => map.get(name).unwrap_or(&Value::Null),
+                Value::Null => &Value::Null,
+                _ if *optional => return Ok(()),
+                other => {
+                    return Err(format!(
+                        "cannot update field {name:?} on {}",
+                        jq_type_name(other)
+                    ));
                 }
-                Value::Null => match transform(Value::Null, b)? {
-                    Some(v) => {
-                        let mut map = Map::new();
-                        map.insert(name.clone(), v);
-                        Ok(Some(Value::Object(map)))
-                    }
-                    None => Ok(Some(Value::Null)),
-                },
-                other if *optional => Ok(Some(other)),
-                other => Err(format!(
-                    "cannot update field {name:?} on {}",
-                    jq_type_name(&other)
-                )),
-            },
-        ),
+            };
+            path.push(Value::String(name.clone()));
+            visit(child, path, b)?;
+            path.pop();
+            Ok(())
+        }),
         Expr::Index {
             target,
             index,
             optional,
         } => {
-            let indices = eval(index, root, env, budget)?;
-            update_path(current, target, root, env, budget, &mut |mut sub, b| {
+            let indices = eval(index, input, env, budget)?;
+            visit_paths(input, target, env, budget, path, &mut |sub, path, b| {
                 for idx in &indices {
-                    match (&mut sub, idx) {
-                        (Value::Object(map), Value::String(k)) => {
-                            let existing = map.get(k).cloned().unwrap_or(Value::Null);
-                            match transform(existing, b)? {
-                                Some(v) => {
-                                    map.insert(k.clone(), v);
-                                }
-                                None => {
-                                    map.remove(k);
-                                }
-                            }
-                        }
-                        (Value::Null, Value::String(k)) => {
-                            if let Some(v) = transform(Value::Null, b)? {
-                                let mut map = Map::new();
-                                map.insert(k.clone(), v);
-                                sub = Value::Object(map);
-                            }
-                        }
-                        (Value::Array(arr), Value::Number(n)) => {
-                            if let Some(i) = n.as_i64()
-                                && let Some(pos) = resolve_array_index(arr.len(), i)
-                            {
-                                let existing = arr[pos].clone();
-                                match transform(existing, b)? {
-                                    Some(v) => arr[pos] = v,
-                                    None => {
-                                        arr.remove(pos);
-                                    }
-                                }
-                            } else if let Some(i) = n.as_i64()
-                                && i >= 0
-                                && let Some(v) = transform(Value::Null, b)?
-                            {
-                                let target_idx = i as usize;
-                                if target_idx < MAX_STREAM_OUTPUTS {
-                                    if arr.len() <= target_idx {
-                                        arr.resize(target_idx + 1, Value::Null);
-                                    }
-                                    arr[target_idx] = v;
-                                }
-                            }
-                        }
-                        _ if *optional => {}
-                        (other, _) => {
-                            return Err(format!(
-                                "cannot update index {} on {}",
-                                jq_type_name(idx),
-                                jq_type_name(other)
-                            ));
-                        }
-                    }
+                    let child = match index_value(sub, idx) {
+                        Ok(v) => v,
+                        Err(_) if *optional => continue,
+                        Err(e) => return Err(e),
+                    };
+                    path.push(idx.clone());
+                    visit(child, path, b)?;
+                    path.pop();
                 }
-                Ok(Some(sub))
+                Ok(())
             })
         }
-        Expr::Iterate { target, optional } => update_path(
-            current,
-            target,
-            root,
-            env,
-            budget,
-            &mut |sub, b| match sub {
-                Value::Array(items) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items {
-                        if let Some(v) = transform(item, b)? {
-                            out.push(v);
+        Expr::Iterate { target, optional } => {
+            visit_paths(input, target, env, budget, path, &mut |sub, path, b| {
+                match sub {
+                    Value::Array(items) => {
+                        for (i, item) in items.iter().enumerate() {
+                            path.push(Value::from(i));
+                            visit(item, path, b)?;
+                            path.pop();
                         }
                     }
-                    Ok(Some(Value::Array(out)))
-                }
-                Value::Object(map) => {
-                    let mut out = Map::with_capacity(map.len());
-                    for (k, v) in map {
-                        if let Some(nv) = transform(v, b)? {
-                            out.insert(k, nv);
+                    Value::Object(map) => {
+                        for (k, v) in map {
+                            path.push(Value::String(k.clone()));
+                            visit(v, path, b)?;
+                            path.pop();
                         }
                     }
-                    Ok(Some(Value::Object(out)))
+                    _ if *optional => {}
+                    other => return Err(format!("cannot iterate-update {}", jq_type_name(other))),
                 }
-                other if *optional => Ok(Some(other)),
-                other => Err(format!("cannot iterate-update {}", jq_type_name(&other))),
-            },
-        ),
+                Ok(())
+            })
+        }
         _ => Err("unsupported path expression on left-hand side of assignment".to_owned()),
     }
 }
@@ -2603,10 +2516,8 @@ fn eval_call(
             Ok(out)
         }
         ("del", 1) => {
-            let updated = update_path(input.clone(), &args[0], input, env, budget, &mut |_, _| {
-                Ok(None)
-            })?;
-            Ok(vec![updated.unwrap_or(Value::Null)])
+            let updated = update_path(input, &args[0], env, budget, &mut |_, _| Ok(None))?;
+            Ok(vec![updated])
         }
         ("getpath", 1) => {
             let paths = eval(&args[0], input, env, budget)?;
@@ -2615,7 +2526,7 @@ fn eval_call(
                 let Value::Array(segments) = path else {
                     return Err("getpath requires an array of path segments".to_owned());
                 };
-                out.push(get_path(input, &segments)?);
+                out.push(get_path(input, &segments)?.clone());
             }
             Ok(out)
         }
@@ -2642,8 +2553,15 @@ fn eval_call(
                 let Value::Array(paths) = pl else {
                     return Err("delpaths requires an array of paths".to_owned());
                 };
+                let mut segments = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let Value::Array(path) = path else {
+                        return Err("delpaths elements must be arrays".to_owned());
+                    };
+                    push_bounded(&mut segments, path)?;
+                }
                 let mut cloned = input.clone();
-                del_paths(&mut cloned, &paths)?;
+                del_paths(&mut cloned, &mut segments)?;
                 out.push(cloned);
             }
             Ok(out)
@@ -2996,34 +2914,8 @@ fn jq_contains(a: &Value, b: &Value, depth: usize) -> Result<bool, String> {
     }
 }
 
-fn get_path(root: &Value, segments: &[Value]) -> Result<Value, String> {
-    let mut cur = root;
-    for seg in segments {
-        match (cur, seg) {
-            (Value::Object(map), Value::String(k)) => match map.get(k) {
-                Some(v) => cur = v,
-                None => return Ok(Value::Null),
-            },
-            (Value::Array(arr), Value::Number(n)) => {
-                if let Some(i) = n.as_i64()
-                    && let Some(pos) = resolve_array_index(arr.len(), i)
-                {
-                    cur = &arr[pos];
-                } else {
-                    return Ok(Value::Null);
-                }
-            }
-            (Value::Null, _) => return Ok(Value::Null),
-            _ => {
-                return Err(format!(
-                    "cannot index {} with {}",
-                    jq_type_name(cur),
-                    jq_type_name(seg)
-                ));
-            }
-        }
-    }
-    Ok(cur.clone())
+fn get_path<'a>(root: &'a Value, segments: &[Value]) -> Result<&'a Value, String> {
+    segments.iter().try_fold(root, index_value)
 }
 
 fn set_path(root: &mut Value, segments: &[Value], val: Value, depth: usize) -> Result<(), String> {
@@ -3066,10 +2958,10 @@ fn set_path(root: &mut Value, segments: &[Value], val: Value, depth: usize) -> R
                     .ok_or_else(|| format!("negative index {i} out of bounds"))?
             } else {
                 let u = i as usize;
-                if u >= MAX_STREAM_OUTPUTS {
-                    return Err("setpath array index exceeds limit".to_owned());
-                }
                 if arr.len() <= u {
+                    if u >= MAX_STREAM_OUTPUTS {
+                        return Err("setpath array index exceeds limit".to_owned());
+                    }
                     arr.resize(u + 1, Value::Null);
                 }
                 u
@@ -3083,74 +2975,75 @@ fn set_path(root: &mut Value, segments: &[Value], val: Value, depth: usize) -> R
     }
 }
 
-fn del_paths(root: &mut Value, paths: &[Value]) -> Result<(), String> {
-    // Sort paths in reverse lexicographical order so higher array indices are
-    // removed before lower ones without shifting remaining sibling indices.
-    let mut normalized: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
-    for p in paths {
-        let Value::Array(segs) = p else {
-            return Err("delpaths elements must be arrays".to_owned());
-        };
-        normalized.push(segs.clone());
+fn del_paths(root: &mut Value, paths: &mut [Vec<Value>]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
     }
-    normalized.sort_by(|a, b| {
-        for (sa, sb) in a.iter().zip(b.iter()) {
-            let ord = jq_cmp(sb, sa);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+    for path in paths.iter_mut() {
+        if path.len() > MAX_EVAL_DEPTH {
+            return Err("delpaths recursion limit exceeded".to_owned());
+        }
+        // Resolve negative indices before compacting any of the parent arrays.
+        for depth in 0..path.len() {
+            if let Some(i) = path[depth].as_i64()
+                && i < 0
+                && let Value::Array(arr) = get_path(root, &path[..depth])?
+                && let Some(pos) = resolve_array_index(arr.len(), i)
+            {
+                path[depth] = Value::from(pos);
             }
         }
-        b.len().cmp(&a.len())
+    }
+    paths.sort_unstable_by(|a, b| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| jq_cmp(a, b))
+            .find(|ord| !ord.is_eq())
+            .unwrap_or_else(|| a.len().cmp(&b.len()))
     });
-    for segs in &normalized {
-        if segs.is_empty() {
-            *root = Value::Null;
-            continue;
-        }
-        del_single_path(root, segs, 0)?;
+    if remove_selected(root, paths, 0) {
+        *root = Value::Null;
     }
     Ok(())
 }
 
-fn del_single_path(cur: &mut Value, segs: &[Value], depth: usize) -> Result<(), String> {
-    if depth > MAX_EVAL_DEPTH {
-        return Err("delpaths recursion limit exceeded".to_owned());
+// A prefix sorts before its descendants. Process each child once, including
+// duplicate paths, and compact each array in a single pass over original indices.
+fn remove_selected(cur: &mut Value, paths: &[Vec<Value>], depth: usize) -> bool {
+    if paths[0].len() == depth {
+        return true;
     }
-    let Some((first, rest)) = segs.split_first() else {
-        return Ok(());
-    };
-    if rest.is_empty() {
-        match (cur, first) {
-            (Value::Object(map), Value::String(k)) => {
-                map.remove(k);
-            }
-            (Value::Array(arr), Value::Number(n)) => {
-                if let Some(i) = n.as_i64()
-                    && let Some(pos) = resolve_array_index(arr.len(), i)
+    let groups = paths.chunk_by(|a, b| a[depth] == b[depth]);
+    match cur {
+        Value::Object(map) => {
+            for group in groups {
+                if let Some(key) = group[0][depth].as_str()
+                    && let Some(child) = map.get_mut(key)
+                    && remove_selected(child, group, depth + 1)
                 {
-                    arr.remove(pos);
+                    map.remove(key);
                 }
             }
-            _ => {}
         }
-        return Ok(());
-    }
-    match (cur, first) {
-        (Value::Object(map), Value::String(k)) => {
-            if let Some(child) = map.get_mut(k) {
-                del_single_path(child, rest, depth + 1)?;
-            }
-        }
-        (Value::Array(arr), Value::Number(n)) => {
-            if let Some(i) = n.as_i64()
-                && let Some(pos) = resolve_array_index(arr.len(), i)
-            {
-                del_single_path(&mut arr[pos], rest, depth + 1)?;
-            }
+        Value::Array(arr) => {
+            let mut indices = groups.filter_map(|group| Some((group[0][depth].as_u64()?, group)));
+            let mut next = indices.next();
+            let mut pos = 0;
+            arr.retain_mut(|child| {
+                let i = pos;
+                pos += 1;
+                if let Some((index, group)) = next
+                    && index == i
+                {
+                    next = indices.next();
+                    return !remove_selected(child, group, depth + 1);
+                }
+                true
+            });
         }
         _ => {}
     }
-    Ok(())
+    false
 }
 
 fn eval_walk(
@@ -3425,6 +3318,73 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(out, json!({"list": [{"cfg": "{\"ok\":2}"}]}));
+    }
+
+    #[test]
+    fn deletes_original_array_positions_once_across_paths_and_updates() {
+        for filter in [
+            "del(.[1,2])",
+            "del(.[1], .[2])",
+            "del(.[2,1,1,-1])",
+            "delpaths([[1],[-1],[2],[1]])",
+            ".[1,2] |= empty",
+        ] {
+            let jq = CompiledJq::compile(filter).unwrap();
+            assert_eq!(
+                jq.eval_value(json!([0, 1, 2])).unwrap(),
+                Some(json!([0])),
+                "{filter}"
+            );
+        }
+        let jq = CompiledJq::compile("del(.rows[0], .rows[1].ad, .rows[-1].ad)").unwrap();
+        let input = json!({"rows":[{"id":1},{"id":2,"ad":true},{"id":3,"ad":false}]});
+        assert_eq!(
+            jq.eval_value(input).unwrap(),
+            Some(json!({"rows":[{"id":2},{"id":3}]}))
+        );
+    }
+
+    #[test]
+    fn delete_predicates_and_dynamic_indices_use_each_original_item() {
+        let jq = CompiledJq::compile(
+            r#"del(.items[] | select(.tags[] == "ad")) | del(.items[] | .[.key])"#,
+        )
+        .unwrap();
+        let input = json!({"items":[
+            {"tags":["news","ad"]},
+            {"tags":["news"],"key":"tracking","tracking":1,"id":2},
+            {"tags":["ad"]},
+        ]});
+        assert_eq!(
+            jq.eval_value(input).unwrap(),
+            Some(json!({"items":[{"tags":["news"],"key":"tracking","id":2}]}))
+        );
+    }
+
+    #[test]
+    fn missing_delete_targets_leave_the_body_untouched_but_assignments_can_create_null() {
+        for filter in [
+            "del(.data.ad)",
+            r#"del(.["data"]["ad"])"#,
+            "del(.items[4].ad)",
+            ".data.ad |= empty",
+            ".seats[]?.ads |= map(select(.ad | not))",
+        ] {
+            let jq = CompiledJq::compile(filter).unwrap();
+            for input in [json!({}), json!({"data":null,"items":[],"ok":true})] {
+                assert_eq!(jq.rewrite_json_body(&input.to_string()), None);
+                assert_eq!(
+                    jq.eval_value(input.clone()).unwrap(),
+                    Some(input),
+                    "{filter}"
+                );
+            }
+        }
+        let jq = CompiledJq::compile(".data.ad = null | del(.missing.ad)").unwrap();
+        assert_eq!(
+            jq.eval_value(json!({})).unwrap(),
+            Some(json!({"data":{"ad":null}}))
+        );
     }
 
     #[test]
