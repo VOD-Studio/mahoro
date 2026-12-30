@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare architecture-specific proxy and rule provider limits during reload."""
+"""Compare HTTP provider fallbacks at startup and architecture-specific load limits during reload."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -63,9 +63,40 @@ def expect_phase(feed, expected, limit):
         feed.release[active.pop(0)].set()
 
 
+def verify_fallbacks(control, names):
+    for kind in ("proxies", "rules"):
+        path = f"/providers/{kind}"
+        status, _, body = ctl["request"](control, "GET", path)
+        assert status == 200, body
+        for name in names:
+            provider = body["providers"][name]
+            assert provider["vehicleType"] == "HTTP", provider
+            if kind == "proxies":
+                expected = [] if name == "omitted" else [name]
+                assert [node["name"] for node in provider["proxies"]] == expected, provider
+            else:
+                assert provider["ruleCount"] == (0 if name == "omitted" else 1), provider
+            status, _, error = ctl["request"](control, "PUT", f"{path}/{name}")
+            assert status == 503 and error["message"].endswith('unsupported protocol scheme ""'), error
+        after = ctl["request"](control, "GET", path)[2]["providers"]
+        for name in names:
+            assert after[name] == body["providers"][name], after[name]
+
+
 def verify(binary, limit, prefix):
     control, mixed = ctl["free_ports"](2)
     initial = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "rules": ["MATCH,DIRECT"]}
+    urls = {"blank": {"url": ""}, "relative": {"url": "rules.yaml"}, "omitted": {"payload": []}}
+    startup = initial | {
+        "proxy-providers": {
+            name: {"type": "http", "payload": [{"type": "direct", "name": name}]} | source
+            for name, source in urls.items()
+        },
+        "rule-providers": {
+            name: {"type": "http", "behavior": "domain", "payload": ["fallback.test"]} | source
+            for name, source in urls.items()
+        },
+    }
     with ExitStack() as stack:
         target = stack.enter_context(ctl["serving"](
             socketserver.ThreadingTCPServer((LOOPBACK, 0), forwarding["TcpEcho"]),
@@ -87,7 +118,8 @@ def verify(binary, limit, prefix):
             "proxy-groups": [{"name": "Selected", "type": "select", "use": ["Proxies7"]}],
             "rules": ["RULE-SET,Rules7,Selected", "MATCH,REJECT"],
         }
-        stack.enter_context(ctl["daemon"](binary, json.dumps(initial), control, mixed, prefix=prefix))
+        stack.enter_context(ctl["daemon"](binary, json.dumps(startup), control, mixed, prefix=prefix))
+        verify_fallbacks(control, urls)
         with ThreadPoolExecutor(max_workers=1) as executor:
             applying = executor.submit(ctl["request"], control, "PUT", "/configs",
                                        {"payload": json.dumps(replacement)}, timeout=20)
