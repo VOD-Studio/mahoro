@@ -20,6 +20,43 @@ use crate::fingerprint::{self, HelloEncoding};
 /// Maximum TLS record payload size accepted by rustls (`MAX_FRAGMENT_LEN + 2048`).
 const MAX_TLS_RECORD_PAYLOAD: usize = 16 * 1024 + 2048;
 
+/// 仅在代理响应头尚未收到任何字节时，才把记录层的关闭原因附到 I/O 错误上。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProxyClose {
+    /// 底层流在记录边界结束，未收到 TLS 关闭通知。
+    Eof,
+    /// 外层 TLS 已确认对端的 close_notify。
+    Notify,
+}
+
+impl ProxyClose {
+    pub fn from_error(error: &io::Error) -> Option<Self> {
+        let mut cause: &(dyn std::error::Error + 'static) = error.get_ref()?;
+        loop {
+            if let Some(close) = cause.downcast_ref::<Self>() {
+                return Some(*close);
+            }
+            // io::Error::source 会跳过它直接包装的错误。
+            cause = if let Some(inner) = cause.downcast_ref::<io::Error>() {
+                inner.get_ref()?
+            } else {
+                cause.source()?
+            };
+        }
+    }
+}
+
+impl std::fmt::Display for ProxyClose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Eof => "EOF before VLESS response header",
+            Self::Notify => "TLS close_notify before VLESS response header",
+        })
+    }
+}
+
+impl std::error::Error for ProxyClose {}
+
 enum Session {
     Client(rustls::ClientConnection),
     Server(rustls::ServerConnection),
@@ -85,19 +122,19 @@ impl Session {
         }
     }
 
-    fn process_new_packets(&mut self) -> io::Result<usize> {
+    fn process_new_packets(&mut self) -> io::Result<bool> {
         match self {
             Self::Client(conn) => conn
                 .process_new_packets()
-                .map(|state| state.plaintext_bytes_to_read())
+                .map(|state| state.peer_has_closed())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
             Self::Server(conn) => conn
                 .process_new_packets()
-                .map(|state| state.plaintext_bytes_to_read())
+                .map(|state| state.peer_has_closed())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
             Self::ShapedClient(conn) => conn
                 .process_new_packets()
-                .map(|state| state.plaintext_bytes_to_read())
+                .map(|state| state.peer_has_closed())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
         }
     }
@@ -156,7 +193,7 @@ pub struct RecordTlsStream<IO> {
     session: Session,
     read_mode: ReadMode,
     record_state: RecordReadState,
-    read_eof: bool,
+    read_close: Option<ProxyClose>,
     write_direct: bool,
     write_closed: bool,
 }
@@ -232,7 +269,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
                 buf: [0; 5],
                 filled: 0,
             },
-            read_eof: false,
+            read_close: None,
             write_direct: false,
             write_closed: false,
         };
@@ -274,6 +311,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
     #[must_use]
     pub fn get_ref(&self) -> &IO {
         &self.io
+    }
+
+    /// 只有逐条读取的客户端才能确认底层 EOF 没有截断 TLS 记录。
+    pub fn record_close(&self) -> Option<ProxyClose> {
+        if self.read_mode != ReadMode::RecordGated || matches!(self.session, Session::Server(_)) {
+            return None;
+        }
+        self.read_close
     }
 
     /// Disables 1-record-at-a-time gating when Vision is inactive or finished with `End`.
@@ -368,7 +413,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
                     let n = rbuf.filled().len();
                     if n == 0 {
                         if *filled == 0 {
-                            self.read_eof = true;
+                            self.read_close = Some(ProxyClose::Eof);
                             let _ = self.session.read_tls(&mut io::empty());
                             let _ = self.session.process_new_packets();
                             return Poll::Ready(Ok(true));
@@ -446,14 +491,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
                         buf: [0; 5],
                         filled: 0,
                     };
-                    if let Err(err) = self.session.process_new_packets() {
-                        if !self.write_direct && self.session.wants_write() {
-                            let _ = self.poll_write_tls_once(cx);
-                        }
-                        return Poll::Ready(Err(err));
-                    }
+                    let processed = self.session.process_new_packets();
                     if !self.write_direct && self.session.wants_write() {
                         let _ = self.poll_write_tls_once(cx);
+                    }
+                    if processed? {
+                        self.read_close = Some(ProxyClose::Notify);
                     }
                     return Poll::Ready(Ok(false));
                 }
@@ -481,7 +524,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
             let _ = self.poll_write_tls_once(cx);
         }
         if n == 0 {
-            self.read_eof = true;
+            self.read_close = Some(ProxyClose::Eof);
             return Poll::Ready(Ok(true));
         }
         Poll::Ready(Ok(false))
@@ -512,7 +555,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for RecordTlsStream<IO> {
                 Err(err) => return Poll::Ready(Err(err)),
             }
 
-            if this.read_eof {
+            if this.read_close == Some(ProxyClose::Eof) {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "peer closed connection without sending TLS close_notify",

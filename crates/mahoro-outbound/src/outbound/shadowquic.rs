@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_dns::resolver::IpFamily;
 use mahoro_net::dialer::DialOptions;
 use mahoro_net::interfaces::canonical_socket_address;
 use mahoro_tls::jls::client_trust_roots;
@@ -15,7 +15,6 @@ use mahoro_transport::shadowquic::{
     Association, ClientBandwidth, CongestionOptions, Session, configure_datagram_limit,
     configure_receive_windows, parse_versions,
 };
-use mahoro_transport::socks5::SocksAddr;
 use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::rustls::client::{ClientSessionMemoryCache, Resumption};
@@ -29,8 +28,7 @@ use tokio::time::{Instant, timeout_at};
 use super::{metadata_to_socks_addr, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 mod resumption;
@@ -418,7 +416,7 @@ impl Handshake {
 
 struct ShadowDatagram {
     association: Association,
-    resolver: Arc<DnsResolver>,
+    initial: SocketAddr,
 }
 
 impl DatagramSocket for ShadowDatagram {
@@ -436,21 +434,9 @@ impl DatagramSocket for ShadowDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let (packet, addr) = self.association.recv().await?;
-            let source = match addr {
-                SocksAddr::Domain(host, port) => {
-                    resolve_udp_target(
-                        &self.resolver,
-                        &Metadata {
-                            host,
-                            dst_port: port,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                }
-                SocksAddr::Ipv4(ip, port) => SocketAddr::from((ip, port)),
-                SocksAddr::Ipv6(ip, port) => SocketAddr::from((ip, port)),
-            };
+            // ShadowQUIC's AddrToNetAddr only promotes binary IPs. Even a
+            // numeric domain is a non-UDP address and uses the original peer.
+            let source = addr.to_socket_addr().unwrap_or(self.initial);
             let len = buffer.len().min(packet.len());
             buffer[..len].copy_from_slice(&packet[..len]);
             Ok((len, source))
@@ -490,17 +476,18 @@ impl ProxyAdapter for ShadowQuic {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let client = self.client(context).await?;
             let association = client.associate(self.udp_over_stream).await?;
             Ok(TrackedDatagram::new(
                 self,
                 Box::new(ShadowDatagram {
                     association,
-                    resolver: context.resolver.clone(),
+                    initial: destination,
                 }),
                 destination,
-                None,
+                resolution,
                 client.peer_ip().to_string(),
             ))
         })

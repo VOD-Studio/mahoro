@@ -472,7 +472,7 @@ impl RunningDevice {
         .map_err(io::Error::other)?
     }
 
-    async fn target(self: &Arc<Self>, metadata: &Metadata) -> io::Result<SocketAddr> {
+    async fn target(self: &Arc<Self>, metadata: &Metadata, ipv6: bool) -> io::Result<SocketAddr> {
         let numeric = numeric_target(metadata);
         let address = if numeric.is_some() || metadata.host.is_empty() {
             numeric
@@ -485,7 +485,7 @@ impl RunningDevice {
                     peer.addresses
                         .iter()
                         .map(|prefix| prefix.addr().to_canonical())
-                        .filter(|ip| allows(self.preference, *ip))
+                        .filter(|ip| (ipv6 || ip.is_ipv4()) && allows(self.preference, *ip))
                         .min_by_key(|ip| {
                             ip.is_ipv6()
                                 != matches!(self.preference, DirectIpPreference::PreferIpv6)
@@ -494,7 +494,7 @@ impl RunningDevice {
         } else {
             let mut name = Name::from_utf8(&metadata.host).map_err(io::Error::other)?;
             name.set_fqdn(true);
-            Some(self.lookup_peer(name).await?)
+            Some(self.lookup_peer(name, ipv6).await?)
         };
         let address = match address {
             Some(ip) if self.destination_routable(ip) => ip,
@@ -507,8 +507,14 @@ impl RunningDevice {
         Ok((address, metadata.dst_port).into())
     }
 
-    async fn lookup_peer(self: &Arc<Self>, name: Name) -> io::Result<IpAddr> {
+    async fn lookup_peer(self: &Arc<Self>, name: Name, ipv6: bool) -> io::Result<IpAddr> {
         let a = self.lookup_address(&name, RecordType::A);
+        if !ipv6 {
+            if matches!(self.preference, DirectIpPreference::Ipv6Only) {
+                return Err(unsupported("IPv6 destination lookups are disabled"));
+            }
+            return a.await;
+        }
         let aaaa = self.lookup_address(&name, RecordType::AAAA);
         match self.preference {
             DirectIpPreference::Ipv4Only => return a.await,
@@ -643,7 +649,9 @@ impl ProxyAdapter for Tailscale {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let runtime = self.running(ctx).await?;
-            let address = runtime.target(metadata).await?;
+            let address = runtime
+                .target(metadata, ctx.resolver.ipv6_enabled())
+                .await?;
             let stream = runtime
                 .device()
                 .tcp_connect(address)
@@ -671,15 +679,18 @@ impl ProxyAdapter for Tailscale {
                 ));
             }
             let runtime = self.running(ctx).await?;
-            let destination = runtime.target(metadata).await?;
+            let destination = runtime
+                .target(metadata, ctx.resolver.ipv6_enabled())
+                .await?;
             Ok(TrackedDatagram::new(
                 self,
                 Box::new(TailnetDatagram {
                     transport: runtime.open_udp(destination.ip()).await?,
-                    runtime: runtime.clone(),
+                    runtime,
+                    resolver: ctx.resolver.clone(),
                 }),
                 destination,
-                None,
+                Default::default(),
                 String::new(),
             ))
         })
@@ -731,6 +742,7 @@ struct LeasedUdp {
 struct TailnetDatagram {
     transport: LeasedUdp,
     runtime: Arc<RunningDevice>,
+    resolver: Arc<mahoro_dns::resolver::DnsResolver>,
 }
 
 impl DatagramSocket for TailnetDatagram {
@@ -739,7 +751,9 @@ impl DatagramSocket for TailnetDatagram {
         metadata: &'a Metadata,
     ) -> Option<BoxFuture<'a, io::Result<SocketAddr>>> {
         Some(Box::pin(async move {
-            self.runtime.target(&metadata.pure()).await
+            self.runtime
+                .target(&metadata.pure(), self.resolver.ipv6_enabled())
+                .await
         }))
     }
 

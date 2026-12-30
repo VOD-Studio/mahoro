@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use mahoro_tls::record_tls::ProxyClose;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
@@ -305,6 +306,7 @@ pub struct VlessStream<IO> {
     pending_write: Vec<u8>,
     write_pos: usize,
     header_sent: bool,
+    raw_tcp: bool,
     resp_state: RespState,
 }
 
@@ -323,11 +325,18 @@ impl<IO> VlessStream<IO> {
             pending_write: header,
             write_pos: 0,
             header_sent: false,
+            raw_tcp: false,
             resp_state: RespState::NeedHeader {
                 buf: [0u8; 2],
                 read: 0,
             },
         })
+    }
+
+    /// 仅在确认没有 TLS、复用或其他帧包装时，才能把零字节读取归为底层 EOF。
+    pub fn with_raw_tcp(mut self, raw_tcp: bool) -> Self {
+        self.raw_tcp = raw_tcp;
+        self
     }
 
     /// Returns a shared reference to the underlying stream.
@@ -354,12 +363,12 @@ impl<IO> VlessStream<IO> {
 async fn read_exact_tcp(
     stream: &tokio::net::TcpStream,
     buf: &mut [u8],
-    eof_msg: &'static str,
+    eof: impl Fn(usize) -> io::Error,
 ) -> io::Result<()> {
     let mut read = 0;
     while read < buf.len() {
         match stream.try_read(&mut buf[read..]) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg)),
+            Ok(0) => return Err(eof(read)),
             Ok(n) => read += n,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 std::future::poll_fn(|cx| stream.poll_read_ready(cx)).await?;
@@ -371,11 +380,22 @@ async fn read_exact_tcp(
     Ok(())
 }
 
+fn header_eof(raw_tcp: bool, read: usize) -> io::Error {
+    if raw_tcp && read == 0 {
+        io::Error::new(io::ErrorKind::UnexpectedEof, ProxyClose::Eof)
+    } else {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "EOF reading VLESS response header",
+        )
+    }
+}
+
 /// Consumes and validates the VLESS v0 server response header directly from a raw [`TcpStream`]
 /// so the remaining download stream can be relayed via zero-copy `splice(2)`.
 pub async fn consume_tcp_response_header(stream: &tokio::net::TcpStream) -> io::Result<()> {
     let mut hdr = [0u8; 2];
-    read_exact_tcp(stream, &mut hdr, "EOF reading VLESS response header").await?;
+    read_exact_tcp(stream, &mut hdr, |read| header_eof(true, read)).await?;
     if hdr[0] != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -387,11 +407,12 @@ pub async fn consume_tcp_response_header(stream: &tokio::net::TcpStream) -> io::
         return Ok(());
     }
     let mut discard = [0u8; u8::MAX as usize];
-    read_exact_tcp(
-        stream,
-        &mut discard[..len],
-        "EOF skipping VLESS response addons",
-    )
+    read_exact_tcp(stream, &mut discard[..len], |_| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "EOF skipping VLESS response addons",
+        )
+    })
     .await
 }
 
@@ -415,10 +436,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for VlessStream<IO> {
                         Poll::Ready(Ok(())) => {
                             let n = rbuf.filled().len();
                             if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "EOF reading VLESS response header",
-                                )));
+                                return Poll::Ready(Err(header_eof(this.raw_tcp, *pos)));
                             }
                             *pos += n;
                             if *pos == 2 {
@@ -609,6 +627,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unclassified_transport_eof_does_not_imply_a_proxy_close() {
+        let target = SocksAddr::Domain("example.test".to_owned(), 443);
+        let mut client = VlessStream::new(
+            tokio::io::empty(),
+            Uuid::nil(),
+            CMD_TCP,
+            Some(&target),
+            None,
+        )
+        .unwrap();
+        let err = client.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(super::ProxyClose::from_error(&err), None);
+    }
+
+    #[tokio::test]
     async fn consume_tcp_response_header_handles_coalesced_addons_and_errors() {
         use tokio::net::{TcpListener, TcpStream};
 
@@ -650,13 +684,18 @@ mod tests {
         let err = consume_tcp_response_header(&client).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
-        // Premature EOF
-        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let client = c.unwrap();
-        let (mut server, _) = s.unwrap();
-        server.write_all(&[0]).await.unwrap();
-        server.shutdown().await.unwrap();
-        let err = consume_tcp_response_header(&client).await.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        for response in [&[][..], &[0], &[0, 1]] {
+            let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let client = c.unwrap();
+            let (mut server, _) = s.unwrap();
+            server.write_all(response).await.unwrap();
+            server.shutdown().await.unwrap();
+            let err = consume_tcp_response_header(&client).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                super::ProxyClose::from_error(&err),
+                response.is_empty().then_some(super::ProxyClose::Eof)
+            );
+        }
     }
 }

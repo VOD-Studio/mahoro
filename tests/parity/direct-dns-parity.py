@@ -8,6 +8,7 @@ import runpy
 import socket
 import socketserver
 import struct
+from threading import Event
 import time
 
 
@@ -23,6 +24,8 @@ class Upstream(socketserver.BaseRequestHandler):
         packet, sock = self.request
         end = dns["name_end"](packet, 12)
         kind, _ = struct.unpack_from("!2H", packet, end)
+        if hasattr(self.server, "queries"):
+            self.server.queries.append((packet[13:13 + packet[12]].decode().lower(), kind))
         answer = b""
         if kind == 1:
             answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(self.server.answer)
@@ -156,6 +159,81 @@ dns:
     print(f"{binary}: direct resolver TCP, UDP, policy inheritance, cache and reload passed")
 
 
+def check_rule_resolution(binary, main, direct, port):
+    ctl, mixed, listen = free_ports(3)
+    main.answer, direct.answer = LOOPBACK, DIRECT
+    for split in (False, True):
+        config = f"""
+mixed-port: {mixed}
+ipv6: false
+rules: ['IP-CIDR,192.0.2.0/24,REJECT', 'MATCH,DIRECT']
+hosts: {{pinned.test: {LOOPBACK}}}
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  use-system-hosts: false
+  enhanced-mode: fake-ip
+  nameserver: [{LOOPBACK}:{main.server_address[1]}]
+"""
+        if split:
+            config += f"  direct-nameserver: [{LOOPBACK}:{direct.server_address[1]}]\n"
+        with daemon(binary, config, ctl, mixed), ExitStack() as sockets:
+            wait_for_tcp(mixed, port)
+            main.queries.clear()
+            direct.queries.clear()
+            fake = redir["query"](listen, "retained.test")
+            assert fake.startswith("198.18."), fake
+            client = socks["start_client"](sockets)
+            peer = DIRECT if split else LOOPBACK
+            source = expect_udp(client, mixed, fake, port, peer, reported=fake)
+            assert expect_udp(client, mixed, fake, port, peer, reported=fake) == source
+            expect_udp(socks["start_client"](sockets), mixed, LOOPBACK, port, LOOPBACK)
+            expect_udp(socks["start_client"](sockets), mixed, "pinned.test", port, LOOPBACK)
+            assert main.queries == [("retained", 1)], main.queries
+            assert direct.queries == ([("retained", 1)] if split else []), direct.queries
+    print(f"{binary}: DIRECT after a resolving rule, retained Fake-IP and literal destinations passed")
+
+
+def check_gost_resolution(binary, main, direct):
+    gost = runpy.run_path(str(Path(__file__).with_name("gost-relay-parity.py")))
+    ctl, mixed = free_ports(2)
+    main.answer, direct.answer = LOOPBACK, DIRECT
+    main.queries.clear()
+    direct.queries.clear()
+    with ExitStack() as stack:
+        relay = socketserver.ThreadingTCPServer((LOOPBACK, 0), gost["Relay"])
+        relay.tls = relay.ws_path = relay.mux = None
+        relay.status = 0
+        relay.partial_ready = Event()
+        relay.requests = []
+        port = stack.enter_context(serving(relay))
+        config = f"""
+mixed-port: {mixed}
+ipv6: false
+proxies: [{{name: Relay, type: gost-relay, server: {LOOPBACK}, port: {port}, udp: true}}]
+rules: ['MATCH,Relay']
+dns:
+  enable: true
+  use-system-hosts: false
+  nameserver: [{LOOPBACK}:{main.server_address[1]}]
+  direct-nameserver: [{LOOPBACK}:{direct.server_address[1]}]
+"""
+        stack.enter_context(daemon(binary, config, ctl, mixed))
+        client = socks["start_client"](stack)
+        client.connect((LOOPBACK, mixed))
+        send, receive = gost["dns"]["udp_send"], gost["dns"]["udp_recv"]
+        send(client, target("first.test", 53), b"first")
+        assert relay.partial_ready.wait(3)
+        send(client, target(DIRECT, 53), b"not the fixed endpoint")
+        send(client, target("second.test", 53), b"second")
+        for payload in (b"first", b"second"):
+            assert receive(client, target(LOOPBACK, 53)) == payload
+        assert main.queries == [("first", 1), ("second", 1)], main.queries
+        assert not direct.queries, direct.queries
+        assert relay.requests == [(129, [(2, target(LOOPBACK, 53)), (4, b"\0\1")])], relay.requests
+    print(f"{binary}: GOST fixed endpoint uses main DNS for both names")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -170,10 +248,14 @@ def main():
             stack.enter_context(serving(socketserver.UDPServer((address, port), UdpPeer)))
         upstreams = [socketserver.UDPServer((LOOPBACK, 0), Upstream) for _ in range(3)]
         for upstream in upstreams:
+            upstream.queries = []
             stack.enter_context(serving(upstream))
         for binary in (args.original, args.build):
             if binary:
-                exercise(str(Path(binary).resolve()), upstreams, port)
+                program = str(Path(binary).resolve())
+                exercise(program, upstreams, port)
+                check_rule_resolution(program, *upstreams[:2], port)
+                check_gost_resolution(program, *upstreams[:2])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ use mahoro_transport::snell::{
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 use super::{
@@ -234,7 +234,8 @@ impl ProxyAdapter for SnellAdapter {
                     "Snell UDP is disabled",
                 ));
             }
-            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let destination = resolution.resolve(&ctx.resolver, metadata).await?;
             let (stream, _) = self.connect_transport(ctx).await?;
             let socket =
                 SnellDatagrams::open(stream, self.version, self.psk.clone(), &self.user_key)
@@ -243,7 +244,7 @@ impl ProxyAdapter for SnellAdapter {
                 self,
                 Box::new(socket),
                 destination,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })

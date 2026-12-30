@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use super::{DatagramRelay, StreamNetwork, StreamTls, dial_server_stream, metadata_to_socks_addr};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target,
+    TrackedDatagram, UdpResolution,
 };
 
 #[derive(Debug)]
@@ -171,7 +171,8 @@ impl ProxyAdapter for Socks5Adapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let mut control = self.connect(ctx).await?;
             let bind = client_handshake(
                 &mut control,
@@ -189,7 +190,7 @@ impl ProxyAdapter for Socks5Adapter {
                     relay,
                 }),
                 target,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })

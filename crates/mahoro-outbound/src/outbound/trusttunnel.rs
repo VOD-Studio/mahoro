@@ -22,8 +22,7 @@ use super::{
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_remote_ip,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 pub(super) struct TrustTunnel {
@@ -279,7 +278,8 @@ impl ProxyAdapter for TrustTunnel {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.endpoint.preference);
+            let destination = resolution.resolve(&ctx.resolver, metadata).await?;
             let (socket, peer): (Box<dyn DatagramSocket>, _) = match &self.transport {
                 Transport::Http2(client) => {
                     let (socket, peer) = client
@@ -304,7 +304,7 @@ impl ProxyAdapter for TrustTunnel {
                 self,
                 socket,
                 destination,
-                None,
+                resolution,
                 peer.map_or_else(|| self.endpoint.server.clone(), |ip| ip.to_string()),
             ))
         })

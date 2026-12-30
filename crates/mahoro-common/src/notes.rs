@@ -37,12 +37,67 @@ pub struct Summary {
     tracker: Option<Box<str>>,
 }
 
+/// Fixed-size observations, not per-packet events. A successful send or
+/// write-back is acceptance by that stage, not delivery to the remote peer.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct UdpCounters {
+    pub lookup_errors: u64,
+    pub send_accepted: u64,
+    pub empty_sends: u64,
+    pub send_errors: u64,
+    pub filtered_peers: u64,
+    pub replies: u64,
+    pub receive_errors: u64,
+    pub receive_timeouts: u64,
+    pub incompatible_family: u64,
+    pub writeback_accepted: u64,
+    pub writeback_queue_full: u64,
+    pub writeback_errors: u64,
+    pub writeback_timeouts: u64,
+}
+
+// Before session dispatch there may be no trace, or one owned by another
+// configuration generation. Keep these counters with the accepting generation.
+#[derive(Clone, Copy, Default, Serialize)]
+struct UdpDrops {
+    admission_rejected: u64,
+    invalid_target: u64,
+    dispatch_rejected: u64,
+    session_full: u64,
+    session_closed: u64,
+}
+
+pub enum UdpDrop {
+    AdmissionRejected,
+    InvalidTarget,
+    DispatchRejected,
+    SessionFull,
+    SessionClosed,
+}
+
+impl UdpDrop {
+    pub fn record(self, store: Option<&Arc<Store>>) {
+        let Some(store) = store else { return };
+        let drops = &mut store.window().udp_drops;
+        let count = match self {
+            Self::AdmissionRejected => &mut drops.admission_rejected,
+            Self::InvalidTarget => &mut drops.invalid_target,
+            Self::DispatchRejected => &mut drops.dispatch_rejected,
+            Self::SessionFull => &mut drops.session_full,
+            Self::SessionClosed => &mut drops.session_closed,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Record {
     #[serde(skip)]
     start: Instant,
     #[serde(flatten)]
     summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp: Option<UdpCounters>,
     events: Vec<Event>,
 }
 
@@ -114,6 +169,7 @@ struct Slot {
 struct Window {
     slots: VecDeque<Slot>,
     evicted: u64,
+    udp_drops: UdpDrops,
     expiring: bool,
 }
 
@@ -137,6 +193,7 @@ pub struct Store(Mutex<Window>);
 #[derive(Serialize)]
 pub struct Index {
     evicted: u64,
+    udp_drops: UdpDrops,
     flows: Vec<Summary>,
 }
 
@@ -154,6 +211,7 @@ impl Store {
         let window = self.window();
         Index {
             evicted: window.evicted,
+            udp_drops: window.udp_drops,
             flows: window
                 .slots
                 .iter()
@@ -215,6 +273,7 @@ impl Store {
                 elapsed_us: 0,
                 tracker: None,
             },
+            udp: (network == "udp").then(UdpCounters::default),
             events: Vec::new(),
         })));
         let context = Context(Arc::downgrade(&record));
@@ -271,6 +330,7 @@ pub async fn explain<T>(work: impl Future<Output = T>) -> (T, Explanation) {
             tracker: None,
             outcome: "active",
         },
+        udp: None,
         events: Vec::new(),
     })));
     let result = CURRENT.scope(Context(Arc::downgrade(&entry)), work).await;
@@ -305,6 +365,18 @@ pub fn finish(outcome: &'static str) {
             record.summary.elapsed_us = elapsed;
             record.summary.outcome = outcome;
         })
+    });
+}
+
+/// Update the current UDP record without consuming the bounded decision log.
+pub fn udp(update: impl FnOnce(&mut UdpCounters)) {
+    let _ = CURRENT.try_with(|ctx| {
+        ctx.update(|record, elapsed| {
+            if let Some(udp) = &mut record.udp {
+                update(udp);
+                record.summary.elapsed_us = elapsed;
+            }
+        });
     });
 }
 

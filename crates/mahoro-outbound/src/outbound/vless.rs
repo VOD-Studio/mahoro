@@ -35,11 +35,11 @@ use super::{
     ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, configure_vless_shadow_tls,
     dial_server_stream, dial_server_transport, ech, get_bool, get_str, get_str_list,
     metadata_to_socks_addr, parse_reality, parse_restls, parse_shadow_tls, parse_v2ray_jls,
-    parse_v2ray_tls_opts, resolve_proxy_addrs, stream_alpn, xhttp,
+    parse_v2ray_tls_opts, stream_alpn, xhttp,
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_pending_handshake,
+    TrackedDatagram, UdpResolution, with_pending_handshake,
 };
 
 #[derive(Debug)]
@@ -387,14 +387,7 @@ impl VlessAdapter {
                 vless_vision::ERR_UNSUPPORTED_OUTER,
             ));
         }
-        let tcp = if let Some(stream) = ctx.dial_via_proxy(&self.server, self.port).await? {
-            stream
-        } else {
-            let addrs = resolve_proxy_addrs(&self.server, self.port, None, &ctx.resolver).await?;
-            let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
-            ctx.capture_brutal_socket(&tcp);
-            Box::new(tcp)
-        };
+        let tcp = super::transport::connect_server(&self.server, self.port, ctx).await?;
         let peer = tcp.as_ref().remote_ip();
         let options = ClientKeyFiles::tls_options(tls, self.client_key_files.as_ref()).await?;
         let mut options = ech::resolve(&options, &self.server, ctx)
@@ -531,13 +524,15 @@ impl ProxyAdapter for VlessAdapter {
             }
             let stream = self.connect_stream(ctx).await?;
             let peer = stream.as_ref().remote_ip();
+            let raw_tcp = stream.as_ref().as_tcp_stream().is_some();
             let vless = VlessStream::new(
                 stream,
                 self.uuid,
                 VLESS_CMD_TCP,
                 Some(&target),
                 self.addons.as_ref(),
-            )?;
+            )?
+            .with_raw_tcp(raw_tcp);
             Ok(with_pending_handshake(Box::new(vless), peer))
         })
     }
@@ -547,7 +542,8 @@ impl ProxyAdapter for VlessAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = if let Some(encryption) = &self.encryption {
                 let stream = self.connect_stream(ctx).await?;
                 let enc = encryption.handshake(stream).await?;
@@ -660,7 +656,7 @@ impl ProxyAdapter for VlessAdapter {
                 self,
                 socket,
                 target,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })

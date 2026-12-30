@@ -18,7 +18,7 @@ use mahoro_dns::resolver::{DnsResolver, IpFamily};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
 };
 
 use self::config::Profile;
@@ -137,7 +137,7 @@ impl ProxyAdapter for ZeroTier {
                     preference,
                 }),
                 destination,
-                None,
+                Default::default(),
                 self.profile.network.clone(),
             ))
         })
@@ -155,9 +155,9 @@ async fn resolve(
         if !target.host.is_empty() {
             target.dst_ip = None;
         }
-        resolve_direct_udp_target(&dns, &target, preference).await
+        resolve_udp_target(&dns, &target, preference).await
     } else {
-        resolve_direct_udp_target(fallback, metadata, preference).await
+        resolve_udp_target(fallback, metadata, preference).await
     }
 }
 

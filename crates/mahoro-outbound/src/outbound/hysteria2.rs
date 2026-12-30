@@ -8,7 +8,6 @@ use std::time::Duration;
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::DnsResolver;
 use mahoro_tls::client::{EchSource, TlsClientOptions};
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::hysteria2::{Association, Obfuscation, Session};
@@ -22,7 +21,7 @@ use tokio::time::timeout;
 use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, UdpResolution,
     with_pending_handshake,
 };
 
@@ -405,17 +404,18 @@ impl ProxyAdapter for Hysteria2 {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let destination = resolve_udp_target(&context.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(self.config.preference);
+            let destination = resolution.resolve(&context.resolver, metadata).await?;
             let session = self.session(context).await?;
             let association = session.associate(self.udp_mtu)?;
             Ok(TrackedDatagram::new(
                 self,
                 Box::new(OutboundDatagram {
                     association,
-                    resolver: context.resolver.clone(),
+                    initial: destination,
                 }),
                 destination,
-                None,
+                resolution,
                 session.remote_addr().ip().to_string(),
             ))
         })
@@ -424,7 +424,7 @@ impl ProxyAdapter for Hysteria2 {
 
 struct OutboundDatagram {
     association: Association,
-    resolver: Arc<DnsResolver>,
+    initial: SocketAddr,
 }
 
 impl DatagramSocket for OutboundDatagram {
@@ -446,21 +446,7 @@ impl DatagramSocket for OutboundDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let (payload, address) = self.association.recv_from().await?;
-            let source = match address {
-                SocksAddr::Domain(host, dst_port) => {
-                    resolve_udp_target(
-                        &self.resolver,
-                        &Metadata {
-                            host,
-                            dst_port,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                }
-                SocksAddr::Ipv4(ip, port) => (ip, port).into(),
-                SocksAddr::Ipv6(ip, port) => (ip, port).into(),
-            };
+            let source = address.sing_udp_source(self.initial)?;
             let copied = buffer.len().min(payload.len());
             buffer[..copied].copy_from_slice(&payload[..copied]);
             Ok((copied, source))

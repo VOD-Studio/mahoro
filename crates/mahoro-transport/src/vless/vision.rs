@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use mahoro_tls::reality::RealityServerStream;
-use mahoro_tls::record_tls::RecordTlsStream;
+use mahoro_tls::record_tls::{ProxyClose, RecordTlsStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use uuid::Uuid;
 
@@ -36,6 +36,11 @@ pub trait VisionCarrier: AsyncRead + AsyncWrite + Unpin + Send {
     /// Verifies that the outer transport supports Vision (e.g. completed TLS 1.3 handshake).
     fn check_vision_supported(&self) -> io::Result<()>;
 
+    /// 不能从任意载体的零字节读取推断 TLS 关闭通知。
+    fn record_close(&self) -> Option<ProxyClose> {
+        None
+    }
+
     /// Drains any decrypted plaintext still buffered inside the outer TLS layer without
     /// reading further bytes from the underlying transport. Returns `Ok(0)` once drained.
     fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize>;
@@ -54,6 +59,10 @@ pub trait VisionCarrier: AsyncRead + AsyncWrite + Unpin + Send {
 impl<T: VisionCarrier + ?Sized> VisionCarrier for Box<T> {
     fn check_vision_supported(&self) -> io::Result<()> {
         (**self).check_vision_supported()
+    }
+
+    fn record_close(&self) -> Option<ProxyClose> {
+        (**self).record_close()
     }
 
     fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -76,6 +85,10 @@ impl<T: VisionCarrier + ?Sized> VisionCarrier for Box<T> {
 impl<T: VisionCarrier + ?Sized> VisionCarrier for &mut T {
     fn check_vision_supported(&self) -> io::Result<()> {
         (**self).check_vision_supported()
+    }
+
+    fn record_close(&self) -> Option<ProxyClose> {
+        (**self).record_close()
     }
 
     fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -101,6 +114,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for RecordTlsStrea
             return Err(io::Error::new(io::ErrorKind::InvalidData, ERR_NOT_TLS13));
         }
         Ok(())
+    }
+
+    fn record_close(&self) -> Option<ProxyClose> {
+        RecordTlsStream::record_close(self)
     }
 
     fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -338,8 +355,26 @@ impl<C: VisionCarrier> AsyncRead for VisionStream<C> {
             match &mut this.read_phase {
                 ReadPhase::ResponseHeader { buf: hdr, filled } => {
                     let mut rbuf = ReadBuf::new(&mut hdr[*filled..]);
-                    ready!(Pin::new(&mut this.carrier).poll_read(cx, &mut rbuf))?;
+                    let result = ready!(Pin::new(&mut this.carrier).poll_read(cx, &mut rbuf));
                     let n = rbuf.filled().len();
+                    if n == 0 && *filled == 0 {
+                        let close = match &result {
+                            Ok(()) => Some(ProxyClose::Notify),
+                            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                                Some(ProxyClose::Eof)
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some(close) = close
+                            && this.carrier.record_close() == Some(close)
+                        {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                close,
+                            )));
+                        }
+                    }
+                    result?;
                     if n == 0 {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,

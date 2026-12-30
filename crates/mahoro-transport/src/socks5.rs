@@ -79,6 +79,16 @@ impl SocksAddr {
         Some(SocketAddr::new(ip.to_canonical(), self.port()))
     }
 
+    /// Sing packet readers promote numeric domains to IPs. For an FQDN the
+    /// tunnel uses the association's initial endpoint, including its port.
+    pub fn sing_udp_source(&self, initial: SocketAddr) -> io::Result<SocketAddr> {
+        match self {
+            Self::Domain(host, port) => sing_domain_source(host, *port, initial),
+            Self::Ipv4(ip, port) => Ok(SocketAddr::new((*ip).into(), *port)),
+            Self::Ipv6(ip, port) => Ok(SocketAddr::new(IpAddr::V6(*ip).to_canonical(), *port)),
+        }
+    }
+
     /// Encodes this address in RFC 1928 wire format (`ATYP + DST.ADDR + DST.PORT`).
     pub fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
         match self {
@@ -214,6 +224,45 @@ impl SocksAddr {
                 format!("unsupported SOCKS5 address type: {other:#x}"),
             )),
         }
+    }
+}
+
+pub(crate) fn sing_domain_source(
+    host: &str,
+    port: u16,
+    initial: SocketAddr,
+) -> io::Result<SocketAddr> {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip.to_canonical(), port));
+    }
+    // Only a valid sing FQDN may fall back. Don't turn malformed addresses
+    // into replies from an unrelated endpoint.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if host == "."
+        || (name.len() <= 253
+            && name
+                .bytes()
+                .any(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'))
+            && name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            }))
+    {
+        Ok(initial)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid sing UDP source",
+        ))
     }
 }
 

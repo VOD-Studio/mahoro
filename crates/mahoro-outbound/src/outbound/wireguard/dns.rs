@@ -5,11 +5,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 
 use mahoro_common::metadata::Metadata;
-use mahoro_dns::resolver::{DnsResolver, IpFamily, NameServer, ResolveResult};
+use mahoro_dns::resolver::{DnsResolver, NameServer, ResolveResult};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, UpstreamRouter};
 use mahoro_tun::ip_stack::IpDatagram;
 
-use crate::adapter::DirectIpPreference;
+use crate::adapter::{DirectIpPreference, resolve_udp_host, resolve_udp_target};
 
 use super::Runtime;
 
@@ -53,18 +53,57 @@ impl RemoteDns {
     }
 
     pub(super) async fn udp_target(&self, metadata: &Metadata) -> io::Result<SocketAddr> {
-        let address = if metadata.host.is_empty() {
-            metadata.dst_ip
+        // An IP rule may already have made a lookup outside the tunnel.
+        if !metadata.host.is_empty() && metadata.scoped_destination().is_none() {
+            resolve_udp_host(&self.resolver, metadata, self.preference).await
         } else {
-            let result = self.lookup(&metadata.host).await?;
-            match self.preference.preferred() {
-                Some(IpFamily::V6) => result.choose_ip(IpFamily::V6),
-                _ => result.choose_any_ip(),
-            }
+            resolve_udp_target(&self.resolver, metadata, self.preference).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_udp_chooses_the_configured_family_from_either_answer_order() {
+    use mahoro_dns::hosts::{HostValue, HostsTable};
+    use mahoro_dns::resolver::ResolverConfig;
+
+    let metadata = Metadata {
+        host: "dual.wg.test".into(),
+        dst_port: 5353,
+        dst_ip: Some("192.0.2.1".parse().unwrap()),
+        ..Default::default()
+    };
+    let v4: SocketAddr = "10.173.0.1:5353".parse().unwrap();
+    let v6: SocketAddr = "[fd73::1]:5353".parse().unwrap();
+    for ips in [[v4, v6], [v6, v4]] {
+        let mut hosts = HostsTable::new(false);
+        hosts
+            .insert(
+                &metadata.host,
+                ips.map(|addr| HostValue::parse(&addr.ip().to_string()))
+                    .into(),
+            )
+            .unwrap();
+        let mut dns = RemoteDns {
+            resolver: DnsResolver::new(ResolverConfig {
+                hosts: Arc::new(hosts),
+                ipv6: true,
+                ..Default::default()
+            }),
+            preference: DirectIpPreference::DualStack,
         };
-        address
-            .map(|ip| SocketAddr::new(ip.to_canonical(), metadata.dst_port))
-            .ok_or_else(|| io::Error::other("WireGuard destination did not resolve"))
+        let answers = dns.lookup(&metadata.host).await.unwrap().ips;
+        assert!(answers.contains(&v4.ip()) && answers.contains(&v6.ip()));
+        for (preference, target) in [
+            (DirectIpPreference::DualStack, v4),
+            (DirectIpPreference::PreferIpv4, v4),
+            (DirectIpPreference::PreferIpv6, v6),
+            (DirectIpPreference::Ipv4Only, v4),
+            (DirectIpPreference::Ipv6Only, v6),
+        ] {
+            dns.preference = preference;
+            assert_eq!(dns.udp_target(&metadata).await.unwrap(), target);
+        }
     }
 }
 

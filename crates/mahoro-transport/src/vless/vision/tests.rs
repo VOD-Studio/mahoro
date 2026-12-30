@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use mahoro_tls::ca::build_server_config;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use mahoro_tls::record_tls::RecordTlsStream;
+use mahoro_tls::record_tls::{ProxyClose, RecordTlsStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -264,6 +264,68 @@ async fn inner_tls12_falls_back_to_padding_end_without_direct_copy() {
     assert!(!vision.is_read_direct());
     assert!(!vision.is_write_direct());
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn vision_close_requires_a_record_boundary_and_no_response_bytes() {
+    let (cert, key) = make_cert();
+    let server_cfg = build_server_config(&cert, &key, vec![]).unwrap();
+    let client_opts = TlsClientOptions {
+        server_name: Some("localhost".to_owned()),
+        custom_ca_pems: vec![String::from_utf8(cert).unwrap()],
+        disable_embed_ca: true,
+        client_fingerprint: Some("chrome".to_owned()),
+        ..Default::default()
+    };
+    let target = SocksAddr::Domain("example.test".to_owned(), 443);
+    let addons = VlessAddons {
+        flow: FLOW_VISION.to_owned(),
+        seed: Vec::new(),
+    };
+    for (response, notify, tail, expected) in [
+        (&[][..], false, &[][..], Some(ProxyClose::Eof)),
+        (&[], true, &[], Some(ProxyClose::Notify)),
+        (&[0], false, &[], None),
+        (&[0], true, &[], None),
+        (&[0, 1], true, &[], None),
+        (&[0, 0], false, &[], None),
+        (&[], false, &[23, 3], None),
+        (&[], false, &[23, 3, 3, 0, 17, 0], None),
+    ] {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let server = async {
+            let mut tls = RecordTlsStream::accept_server(&mut server_io, Arc::clone(&server_cfg))
+                .await
+                .unwrap();
+            read_request_header(&mut tls).await.unwrap();
+            tls.write_all(response).await.unwrap();
+            if notify {
+                tls.shutdown().await.unwrap();
+            } else {
+                tls.flush().await.unwrap();
+                drop(tls);
+                server_io.write_all(tail).await.unwrap();
+                server_io.shutdown().await.unwrap();
+            }
+        };
+        let client = async {
+            let tls = RecordTlsStream::connect_shaped(client_io, &client_opts, "localhost")
+                .await
+                .unwrap();
+            let mut stream =
+                VisionStream::client(tls, Uuid::new_v4(), CMD_TCP, Some(&target), &addons).unwrap();
+            stream.write_all(b"x").await.unwrap();
+            stream.flush().await.unwrap();
+            stream.read_u8().await.unwrap_err()
+        };
+        let ((), err) = tokio::join!(server, client);
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(ProxyClose::from_error(&err), expected);
+        assert_eq!(
+            ProxyClose::from_error(&std::io::Error::other(err)),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

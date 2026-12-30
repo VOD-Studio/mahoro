@@ -219,9 +219,7 @@ impl MuxClient {
         Connect: Future<Output = io::Result<MuxCarrier<IO>>>,
     {
         let (stream, peer) = self.open(dial).await?;
-        let destination = SocksAddr::from_socket_addr(destination);
-        let stream = ClientStream::new(stream, 3, &destination).await?;
-        Ok((MuxDatagrams::new(stream, &destination), peer))
+        Ok((MuxDatagrams::new(stream, destination).await?, peer))
     }
 }
 
@@ -374,19 +372,23 @@ impl<S: StreamSession> StreamPool<S> {
 }
 
 pub struct MuxDatagrams {
+    initial: SocketAddr,
     mode: PacketMode,
     reader: Mutex<PacketReader<ReadHalf<MuxChild>>>,
     writer: Mutex<PacketWriter<WriteHalf<MuxChild>>>,
 }
 
 impl MuxDatagrams {
-    fn new(stream: MuxChild, destination: &SocksAddr) -> Self {
+    async fn new(stream: BoxedMux, initial: SocketAddr) -> io::Result<Self> {
+        let destination = SocksAddr::from_socket_addr(initial);
+        let stream = ClientStream::new(stream, 3, &destination).await?;
         let (reader, writer) = tokio::io::split(stream);
-        Self {
-            mode: PacketMode::socks5(destination),
+        Ok(Self {
+            initial,
+            mode: PacketMode::socks5(&destination),
             reader: Mutex::new(PacketReader::new(reader)),
             writer: Mutex::new(PacketWriter::new(writer)),
-        }
+        })
     }
 
     /// A cancelled partial send is completed by the next send (see [`PacketWriter`]).
@@ -407,13 +409,7 @@ impl MuxDatagrams {
             .await
             .receive(output, |data| self.mode.decode(data))
             .await?;
-        let source = source.to_socket_addr().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sing-mux UDP source is not an IP address",
-            )
-        })?;
-        Ok((size, source))
+        Ok((size, source.sing_udp_source(self.initial)?))
     }
 }
 
@@ -553,14 +549,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn udp_reply_source_preserves_the_mux_stream_after_a_hostname() {
+        let initial = "127.0.0.1:53".parse().unwrap();
+        let second = "[::1]:5353".parse().unwrap();
+        let (io, mut peer) = tokio::io::duplex(256);
+        let socket = MuxDatagrams::new(Box::new(io), initial).await.unwrap();
+        peer.write_u8(0).await.unwrap(); // Successful stream response.
+        let mode = PacketMode::socks5(&SocksAddr::from_socket_addr(initial));
+        for (address, source, data) in [
+            (SocksAddr::Domain("::1".into(), 5353), second, b"v6"),
+            (SocksAddr::Domain("reply.test".into(), 54), initial, b"dn"),
+            (SocksAddr::from_socket_addr(second), second, b"ip"),
+        ] {
+            mode.write(&mut peer, &address, data).await.unwrap();
+            let mut output = [0; 2];
+            assert_eq!(socket.recv_from(&mut output).await.unwrap(), (2, source));
+            assert_eq!(&output, data);
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_send_only_finishes_datagrams_that_started() {
         let (io, mut peer) = tokio::io::duplex(9);
         let target = "127.0.0.1:53".parse().unwrap();
-        let destination = SocksAddr::from_socket_addr(target);
-        let child = ClientStream::new(Box::new(io) as BoxedMux, 3, &destination)
-            .await
-            .unwrap();
-        let socket = MuxDatagrams::new(child, &destination);
+        let socket = MuxDatagrams::new(Box::new(io), target).await.unwrap();
 
         // The handshake fills the pipe, so this send has no wire bytes to finish.
         assert!(socket.send_to(b"discard", target).now_or_never().is_none());

@@ -626,10 +626,14 @@ pub(crate) enum AssocVersion {
 
 impl ServerAssociation {
     /// Receives the next reassembled UDP payload and target address from the client.
-    /// `WouldBlock` marks packet loss after the association's receive queue filled.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, SocksAddr)> {
-        let (target, payload) = self.incoming.lock().await.recv().await?;
-        Ok((payload, target))
+        let mut incoming = self.incoming.lock().await;
+        // The server queues whole datagrams after reassembly.
+        loop {
+            if let Some((target, payload)) = incoming.recv().await? {
+                return Ok((payload, target));
+            }
+        }
     }
 
     /// Sends one UDP reply back to the client using the association's current relay mode.

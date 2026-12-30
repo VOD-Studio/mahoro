@@ -13,6 +13,9 @@ use crate::quic::{local_addr, relay_udp};
 use crate::trojan::relay_sing_tcp_with_routes;
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
+#[cfg(test)]
+mod tests;
+
 pub async fn handle_request(
     request: Request,
     local: SocketAddr,

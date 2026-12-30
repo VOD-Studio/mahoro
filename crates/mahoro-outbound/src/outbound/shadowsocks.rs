@@ -9,7 +9,6 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_dns::resolver::IpFamily;
 use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{self, Ss2022Udp, SsCipherKind, SsStream};
@@ -24,11 +23,11 @@ use tokio::io::AsyncWriteExt;
 use super::{
     DatagramRelay, JlsTransport, SimpleObfsOptions, StreamTls, TlsPlugin, dial_server_stream,
     dial_server_transport, get_bool, get_str, kcptun, metadata_to_socks_addr, parse_jls_plugin,
-    parse_restls_plugin, parse_shadow_tls_plugin, shadowsocks_plugin,
+    parse_restls_plugin, parse_shadow_tls_plugin, resolve_proxy_peer, shadowsocks_plugin,
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, resolve_udp_target, with_remote_ip,
+    TrackedDatagram, UdpResolution, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -578,12 +577,13 @@ impl DatagramSocket for ShadowsocksDatagram {
                 }
                 ShadowsocksUdpCipher::Plain => unpack_shadowsocks_datagram(buffer, 0..size)?,
             };
-            let source = source
-                .to_socket_addr()
-                .or(self.domain_source_fallback)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
-                })?;
+            if let Some(initial) = self.domain_source_fallback {
+                return Ok((payload_len, source.sing_udp_source(initial)?));
+            }
+            // SSR accepts only binary IP sources.
+            let source = source.to_socket_addr().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Shadowsocks UDP source")
+            })?;
             Ok((
                 payload_len,
                 SocketAddr::new(source.ip().to_canonical(), source.port()),
@@ -629,25 +629,22 @@ impl ProxyAdapter for ShadowsocksAdapter {
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
         Box::pin(async move {
-            let target = resolve_udp_target(&ctx.resolver, metadata).await?;
+            let resolution = UdpResolution::Main(ctx.ip_preference);
+            let target = resolution.resolve(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = match self.udp_transport {
                 ShadowsocksUdpTransport::Stream(version) => {
                     let stream = self.connect_stream(&version.destination(), ctx).await?;
                     Box::new(UotClient::connect(stream, version, target).await?)
                 }
                 ShadowsocksUdpTransport::Datagram => {
-                    let ip = ctx
-                        .resolver
-                        .resolve_proxy_host(&self.server, None)
-                        .await
-                        .map_err(io::Error::other)?
-                        .choose_ip(IpFamily::V4)
-                        .ok_or_else(|| {
-                            io::Error::other("Shadowsocks UDP relay server did not resolve")
-                        })?;
-                    let relay =
-                        DatagramRelay::bind(SocketAddr::new(ip.to_canonical(), self.port), ctx)
-                            .await?;
+                    let peer = resolve_proxy_peer(
+                        &self.server,
+                        self.port,
+                        ctx.ip_preference,
+                        &ctx.resolver,
+                    )
+                    .await?;
+                    let relay = DatagramRelay::bind(peer, ctx).await?;
                     let auth = self.ssr_auth.as_ref().filter(|auth| auth.has_udp_auth());
                     let cipher = match (&self.cipher, auth) {
                         (ShadowsocksCipher::Stream(cipher), Some(auth)) => {
@@ -684,7 +681,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     Box::new(ShadowsocksDatagram {
                         relay,
                         cipher,
-                        // Mihomo uses the first resolved target for a reply from a domain.
+                        // Only native Shadowsocks uses sing's packet reader.
                         domain_source_fallback: (self.proxy_type == ProxyType::Shadowsocks)
                             .then_some(target),
                     })
@@ -694,12 +691,81 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 self,
                 socket,
                 target,
-                None,
+                resolution,
                 self.server.clone(),
             ))
         })
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use mahoro_common::metadata::Network;
+    use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
+    use mahoro_net::dialer::Dialer;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_reply_source_uses_only_the_configured_shadowsocks_relay() -> io::Result<()> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
+        let adapter = ShadowsocksAdapter::new(
+            "peer".into(),
+            "127.0.0.1".into(),
+            peer.local_addr()?.port(),
+            "none",
+            "local",
+            true,
+        )
+        .unwrap();
+        let context = DialContext::new(
+            Arc::new(Dialer::default()),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        );
+        let first = SocketAddr::from(([127, 0, 0, 1], 53));
+        let second = SocketAddr::from(([127, 0, 0, 2], 5353));
+        let target = Metadata {
+            network: Network::Udp,
+            dst_ip: Some(first.ip()),
+            dst_port: first.port(),
+            ..Default::default()
+        };
+        let association = adapter.dial_datagram(&target, &context).await?;
+        let socket = association.socket;
+        let mut buf = [0; 128];
+        let deadline = Duration::from_secs(2);
+        socket.send_to(b"a", first).await?;
+        let (_, relay) = timeout(deadline, peer.recv_from(&mut buf)).await??;
+        socket.send_to(b"b", second).await?;
+        let (_, reused) = timeout(deadline, peer.recv_from(&mut buf)).await??;
+        assert_eq!(reused, relay);
+
+        let mut frame = SocksAddr::Domain(second.ip().to_string(), second.port()).to_bytes()?;
+        frame.extend_from_slice(b"other");
+        other.send_to(&frame, relay).await?;
+        frame.truncate(frame.len() - 5);
+        frame.extend_from_slice(b"valid");
+        peer.send_to(&frame, relay).await?;
+        let (size, source) = timeout(deadline, socket.recv_from(&mut buf)).await??;
+        assert_eq!(source, second);
+        assert_eq!(&buf[..size], b"valid");
+
+        peer.send_to(b"\x03\x09short", relay).await?;
+        assert_eq!(
+            timeout(deadline, socket.recv_from(&mut buf))
+                .await?
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
     }
 }

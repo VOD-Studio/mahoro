@@ -406,7 +406,7 @@ async fn bootstrap_lookup_inner(
     let result = options
         .bootstrap
         .cache
-        .exchange_answer(query, || {
+        .exchange_answer(query, false, || {
             let mut options = options.clone();
             options.bootstrap_query = true;
             let race = Arc::new(UpstreamRace {

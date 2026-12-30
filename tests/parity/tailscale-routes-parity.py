@@ -259,6 +259,24 @@ def run_daemon_case(label, binary, work, net, profile_name, proxy_extra, check_f
     print(f"{label}/{profile_name}: passed", flush=True)
 
 
+def check_peer_family(net, ctl, mixed, dns_port):
+    dns_expect_ip(dns_port, "sub.route.mahoro.test", 1, "10.90.0.10")
+    # Both answers exist on the overlay. Change only the application's
+    # global switch, not the peer DNS transport or the adapter.
+    for index, enabled in enumerate((True, False, True)):
+        if index:
+            assert controller["request"](ctl, "PATCH", "/configs", {"ipv6": enabled})[0] == 204
+        name = f"sub.family{index}.route.mahoro.test"
+        port = 9050 + index
+        before = len(read_events(net["logs"]["router"]))
+        socks_udp_echo(mixed, name, port, b"peer-family")
+        flows = {e["dst"] for e in read_events(net["logs"]["router"])[before:]
+                 if e.get("event") == "flow"}
+        expected = "[fd42:90::10]" if enabled else "10.90.0.10"
+        assert f"{expected}:{port}" in flows, (name, enabled, flows)
+    dns_expect_ip(dns_port, "sub.peer.route.mahoro.test", 28, "fd42:90::10")
+
+
 def run_suite(args):
     tail_helpers["setup_network"](ipv6_control=False)
     os.umask(0o077)
@@ -318,6 +336,17 @@ def run_suite(args):
         router_udp6_port = int(router["udp6"].rsplit(":", 1)[1])
 
         for label, binary in binaries:
+            if args.only_peer_family:
+                # Match hosts with a usable IPv6 interface without changing the
+                # underlay topology of the exit-node and subnet tests.
+                peer_net = {**net, "env": net["env"] | {"SKIP_SYSTEM_IPV6_CHECK": "true"}}
+                run_daemon_case(
+                    label, binary, work, peer_net, "peer_family",
+                    {"ip-version": "ipv6-prefer", "accept-routes": True},
+                    lambda _host, ctl, mixed, dns: check_peer_family(net, ctl, mixed, dns),
+                    args.original,
+                )
+                continue
             # 1. ephemeral: true + accept-routes: false
             def check_ephemeral(hostname, _ctl, mixed, dns_port):
                 dns_expect_ip(dns_port, f"router.{DOMAIN}", 1, router["ipv4"])
@@ -453,6 +482,9 @@ def run_suite(args):
                 check_non_exit, args.original,
             )
 
+    if args.only_peer_family:
+        return
+
     # Network 2: Non-peerAPI exit node falling back to DNSConfig.FallbackResolvers + exit data path.
     dns_fallback = {
         "magic_dns": True,
@@ -559,6 +591,7 @@ def main():
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", dest="native", type=Path)
     parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--only-peer-family", action="store_true", help="compare live IPv6 changes for peer names")
     parser.add_argument("--work", type=Path)
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -593,6 +626,8 @@ def main():
         ]
         if args.native:
             argv += ["--build", str(args.native)]
+        if args.only_peer_family:
+            argv.append("--only-peer-family")
         env = dict(os.environ) | {"MAHORO_TAIL_PARENT_NET": os.readlink("/proc/self/ns/net")}
         subprocess.run(argv, env=env, check=True, timeout=360)
 

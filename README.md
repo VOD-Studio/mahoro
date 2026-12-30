@@ -76,6 +76,16 @@ flows, and resets on reload. Each retains 48 events with proxy labels up to
 96 bytes; `omitted` and `evicted` report truncation. Terminal outcomes are
 separate. No URL, packet, credentials or HTTP content is retained.
 
+For UDP, the index's `udp_drops` counts admission and queue losses since
+reload. A flow's `udp` counters separate target lookup and send errors,
+accepted sends (including `empty_sends`), filtered peers, receive errors and
+timeouts, replies, and write-back results. `incompatible_family` is checked
+after Fake-IP restoration. Zero replies means none observed, not proof of
+remote loss. Acceptance by an adapter or local reply queue does not prove
+delivery. Embedded hosts can pass `TunFdOptions.health` to track complete
+writes, short writes, errors, backpressure and read EOF per TUN attachment,
+not per flow.
+
 For more detail, `connection-trace: {enable: true}` independently enables
 `GET /mahoro/traces` and `GET /mahoro/traces/{id}`. Unlike notes, a trace
 can include source, destination, matched rule and byte totals. When both
