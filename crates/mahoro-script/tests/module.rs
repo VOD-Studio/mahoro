@@ -382,3 +382,138 @@ http-response "^https://api\.example\.com/item" script-path=https://scripts.exam
         r"^https://api\.example\.com/item"
     );
 }
+
+#[test]
+fn compiles_shadowrocket_srmodule_with_jq_rules_duplicate_scripts_zero_max_size_and_json_args() {
+    let srmodule = "\u{feff}#!name=墨鱼去广告模块\n\
+#!desc=Shadowrocket & Surge AdBlock compatibility regression\n\
+#!arguments=toggle_off:# disabled,dyn_sec:[General],flag_ok:ok\n\
+\n\
+{{{dyn_sec}}}\n\
+force-http-engine-hosts = %APPEND% plain.ads.test\n\
+\n\
+[MITM]\n\
+hostname = %APPEND% api.ads.test:8444, 2402:4e00:1200:ed00:0:9089:6dac:96b6 # comment\n\
+\n\
+[Body Rewrite]\n\
+http-response-jq ^https://api\\.ads\\.test/feed 'if .tag == \"\\\"ad\\\"\" then del(.banner) else . end'\n\
+http-request-jq ^https://api\\.ads\\.test/track '.device = \"anon\"'\n\
+http-response-jq ^https://api\\.ads\\.test/bad 'if (broken'\n\
+\n\
+[Map Local]\n\
+^https://api\\.ads\\.test/cfg data-type=text data=\"{\"code\": 0, \"msg\": \"ok\"}\" status-code=200 header=\"Content-Type: application/json\"\n\
+\n\
+[Rule]\n\
+DOMAIN-WILDCARD,*-ad-*.example.com,REJECT,extended-matching,pre-matching\n\
+DEST-PORT,4480,REJECT-NO-DROP,pre-matching\n\
+PROTOCOL,QUIC,REJECT\n\
+AND,((DOMAIN,api.pdd.test,extended-matching),(PROTOCOL,QUIC)),REJECT-NO-DROP,pre-matching\n\
+AND,((GEOIP,HK),(AND,((PROTOCOL,UDP),(OR,((DEST-PORT,500),(DEST-PORT,16384\u{2013}16403)))))),PROXY\n\
+AND,((IP-ASN,13335),(DOMAIN-SUFFIX,cf.test)),DIRECT\n\
+AND,((URL-REGEX,\"^http://1\\.2\\.3\\.4/d\"),(USER-AGENT,\"*demo*\")),REJECT\n\
+URL-REGEX,\"^https?://api\\.ads\\.test/splash\",REJECT-DROP,extended-matching\n\
+\n\
+[Script]\n\
+{{{toggle_off}}} = type=cron, cronexp=\"0 0 * * *\", script-path=https://scripts.test/off.js\n\
+weibo_json.js = type=http-response, pattern=^https://api\\.ads\\.test/a, requires-body=1, max-size=0, script-path=https://scripts.test/wb.js, argument=\"{\"purify\":1,\"mode\":\"{{{flag_ok}}}\"}\"\n\
+weibo_json.js = type=http-response, pattern=^https://api\\.ads\\.test/b, requires-body=1, max-size=-1, script-path=https://scripts.test/wb.js, argument=banner\"->moyu\", timeout=15\n\
+cron-job = type=cron, cronexpr=\"0 9 * * *\", script-path=https://scripts.test/cron.js\n\
+http-response ^https://api\\.ads\\.test/legacy requires-body=1,script-path=https://scripts.test/legacy.js\n";
+
+    assert_eq!(
+        ModuleFormat::parse("srmodule").unwrap(),
+        ModuleFormat::Sgmodule
+    );
+    assert_eq!(
+        ModuleFormat::parse("shadowrocket").unwrap(),
+        ModuleFormat::Sgmodule
+    );
+
+    let compiled = compile_module(
+        "fallback",
+        Some("https://example.com/Adblock.srmodule"),
+        srmodule,
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("compile srmodule");
+
+    assert_eq!(compiled.format, ModuleFormat::Sgmodule);
+    assert_eq!(compiled.force_http_engine_hosts, vec!["plain.ads.test"]);
+    assert_eq!(
+        compiled.mitm_hostnames,
+        vec!["api.ads.test:8444", "2402:4e00:1200:ed00:0:9089:6dac:96b6"]
+    );
+
+    // 2 valid jq body rewrites + 1 URL-REGEX reject rule -> 3 rewrites (invalid jq warns cleanly).
+    assert_eq!(compiled.rewrites.len(), 3);
+    assert_eq!(compiled.rewrites[0].action, "response-body-jq");
+    assert_eq!(
+        compiled.rewrites[0].body_pattern.as_deref(),
+        Some(r#"if .tag == "\"ad\"" then del(.banner) else . end"#)
+    );
+    assert_eq!(compiled.rewrites[1].action, "request-body-jq");
+    assert_eq!(compiled.rewrites[2].action, "reject-drop");
+    assert_eq!(
+        compiled.rewrites[2].pattern,
+        r"^https?://api\.ads\.test/splash"
+    );
+
+    // Map Local preserves JSON with spaces and unescaped inner quotes.
+    assert_eq!(compiled.map_locals.len(), 1);
+    assert_eq!(
+        compiled.map_locals[0].body.as_deref(),
+        Some(r#"{"code": 0, "msg": "ok"}"#)
+    );
+    assert_eq!(compiled.map_locals[0].status, 200);
+    assert_eq!(
+        compiled.map_locals[0].content_type.as_deref(),
+        Some("application/json")
+    );
+
+    // Normalized routing rules (L7 AND rule warns cleanly instead of emitting unparseable rule).
+    assert_eq!(
+        compiled.rules,
+        vec![
+            "DOMAIN-WILDCARD,*-ad-*.example.com,REJECT",
+            "DST-PORT,4480,REJECT",
+            "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+            "AND,((DOMAIN,api.pdd.test),(NETWORK,UDP),(DST-PORT,443)),REJECT",
+            "AND,((GEOIP,HK),(AND,((NETWORK,UDP),(OR,((DST-PORT,500),(DST-PORT,16384-16403)))))),PROXY",
+            "AND,((IP-ASN,13335),(DOMAIN-SUFFIX,cf.test)),DIRECT",
+        ]
+    );
+
+    // 4 active scripts (toggled-off cron skipped; duplicate script names disambiguated).
+    assert_eq!(compiled.scripts.len(), 4);
+    assert!(compiled.scripts[0].name.ends_with("/weibo_json.js"));
+    assert!(compiled.scripts[1].name.ends_with("/weibo_json.js#2"));
+    assert_eq!(compiled.scripts[0].max_size, None);
+    assert_eq!(compiled.scripts[1].max_size, None);
+    assert_eq!(compiled.scripts[0].argument, r#"{"purify":1,"mode":"ok"}"#);
+    assert_eq!(compiled.scripts[1].argument, r#"banner"->moyu""#);
+    assert_eq!(compiled.scripts[1].timeout_secs, Some(15.0));
+    assert_eq!(compiled.scripts[2].cron.as_deref(), Some("0 9 * * *"));
+    assert_eq!(compiled.scripts[3].script_type, "http-response");
+    assert_eq!(
+        compiled.scripts[3].url_match,
+        r"^https://api\.ads\.test/legacy"
+    );
+    assert!(compiled.scripts[3].requires_body);
+
+    // Two distinct pure-Chinese modules must produce distinct non-colliding rule IDs.
+    let other = compile_module(
+        "fallback",
+        Some("weibo.module"),
+        "#!name=微博去广告模块\n[URL Rewrite]\n^https://wb\\.test/ad _ reject\n",
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("compile second chinese module");
+    assert_ne!(compiled.rewrites[0].id, other.rewrites[0].id);
+    assert!(
+        !compiled.rewrites[0].id.contains("mod::"),
+        "non-ASCII module slug must not be empty: {}",
+        compiled.rewrites[0].id
+    );
+}

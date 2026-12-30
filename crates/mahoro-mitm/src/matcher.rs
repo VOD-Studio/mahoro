@@ -13,9 +13,47 @@ use crate::MitmError;
 /// regardless of order in the configured list.
 #[derive(Debug, Clone)]
 pub struct HostPortMatcher {
-    includes: Vec<HostPattern>,
-    excludes: Vec<HostPattern>,
+    includes: Vec<HostRule>,
+    excludes: Vec<HostRule>,
     ports: Vec<RangeInclusive<u16>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostRule {
+    pattern: HostPattern,
+    port: Option<u16>,
+}
+
+impl HostRule {
+    fn parse(raw: &str) -> Result<Self, MitmError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MitmError::InvalidConfig(
+                "hostname pattern must not be empty".to_owned(),
+            ));
+        }
+        if trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(MitmError::InvalidConfig(format!(
+                "invalid hostname pattern {raw:?}: contains whitespace or control characters"
+            )));
+        }
+
+        let (host_part, port) = split_optional_host_port(trimmed, raw)?;
+        let pattern = HostPattern::parse(host_part)?;
+        Ok(Self { pattern, port })
+    }
+
+    fn matches_host(
+        &self,
+        normalized_host: &str,
+        host_ip: Option<IpAddr>,
+        dst_ip: Option<IpAddr>,
+    ) -> bool {
+        self.pattern.matches(normalized_host, host_ip, dst_ip)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +131,43 @@ impl HostPattern {
     }
 }
 
+fn split_optional_host_port<'a>(
+    trimmed: &'a str,
+    raw: &str,
+) -> Result<(&'a str, Option<u16>), MitmError> {
+    let unbracketed = strip_brackets(trimmed);
+    // Unbracketed IPv6 addresses and CIDR blocks contain `:` without a port suffix.
+    if unbracketed.contains('/') || unbracketed.parse::<IpAddr>().is_ok() {
+        return Ok((trimmed, None));
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some((host, tail)) = after_open.split_once(']')
+    {
+        if tail.is_empty() {
+            return Ok((trimmed, None));
+        }
+        if let Some(port_str) = tail.strip_prefix(':') {
+            let port = parse_nonzero_port(port_str, raw)?;
+            return Ok((host, Some(port)));
+        }
+        return Err(MitmError::InvalidConfig(format!(
+            "invalid bracketed hostname pattern {raw:?}"
+        )));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        if host.is_empty() {
+            return Err(MitmError::InvalidConfig(format!(
+                "invalid hostname pattern {raw:?}"
+            )));
+        }
+        let port = parse_nonzero_port(port_str, raw)?;
+        return Ok((host, Some(port)));
+    }
+    Ok((trimmed, None))
+}
+
 impl HostPortMatcher {
     /// Compiles hostname rules and port specifications into a matcher.
     pub fn new(
@@ -109,14 +184,14 @@ impl HostPortMatcher {
                 ));
             }
             if let Some(rest) = trimmed.strip_prefix('-') {
-                let pattern = HostPattern::parse(rest).map_err(|_| {
+                let rule = HostRule::parse(rest).map_err(|_| {
                     MitmError::InvalidConfig(format!(
                         "invalid hostname exclusion pattern {trimmed:?}"
                     ))
                 })?;
-                excludes.push(pattern);
+                excludes.push(rule);
             } else {
-                includes.push(HostPattern::parse(trimmed)?);
+                includes.push(HostRule::parse(trimmed)?);
             }
         }
 
@@ -135,7 +210,8 @@ impl HostPortMatcher {
     /// Returns `true` when the matcher can never match any connection.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.includes.is_empty() || self.ports.is_empty()
+        self.includes.is_empty()
+            || (self.ports.is_empty() && !self.includes.iter().any(|rule| rule.port.is_some()))
     }
 
     /// Returns `true` if `port` falls within any configured port entry.
@@ -150,24 +226,18 @@ impl HostPortMatcher {
         if self.includes.is_empty() {
             return false;
         }
-        let unbracketed = strip_brackets(host.trim());
-        let host_ip = unbracketed
-            .parse::<IpAddr>()
-            .ok()
-            .map(|ip| ip.to_canonical());
-        let normalized_host = unbracketed.trim_end_matches('.').to_ascii_lowercase();
-        let dst_ip = dst_ip.map(|ip| ip.to_canonical());
+        let (normalized_host, host_ip, dst_ip) = normalize_lookup(host, dst_ip);
 
         if self
             .excludes
             .iter()
-            .any(|pattern| pattern.matches(&normalized_host, host_ip, dst_ip))
+            .any(|rule| rule.port.is_none() && rule.matches_host(&normalized_host, host_ip, dst_ip))
         {
             return false;
         }
         self.includes
             .iter()
-            .any(|pattern| pattern.matches(&normalized_host, host_ip, dst_ip))
+            .any(|rule| rule.matches_host(&normalized_host, host_ip, dst_ip))
     }
 
     /// Returns `true` if `host` and `port` match the MITM policy.
@@ -179,8 +249,39 @@ impl HostPortMatcher {
     /// Returns `true` if `host` (or optional `dst_ip`) and `port` match the MITM policy.
     #[must_use]
     pub fn matches_target(&self, host: &str, dst_ip: Option<IpAddr>, port: u16) -> bool {
-        self.matches_port(port) && self.matches_host(host, dst_ip)
+        if port == 0 || self.includes.is_empty() {
+            return false;
+        }
+        let (normalized_host, host_ip, dst_ip) = normalize_lookup(host, dst_ip);
+        if self.excludes.iter().any(|rule| {
+            rule.port.is_none_or(|p| p == port)
+                && rule.matches_host(&normalized_host, host_ip, dst_ip)
+        }) {
+            return false;
+        }
+        let port_allowed = self.matches_port(port);
+        self.includes.iter().any(|rule| {
+            let port_ok = match rule.port {
+                Some(p) => p == port,
+                None => port_allowed,
+            };
+            port_ok && rule.matches_host(&normalized_host, host_ip, dst_ip)
+        })
     }
+}
+
+fn normalize_lookup(
+    host: &str,
+    dst_ip: Option<IpAddr>,
+) -> (String, Option<IpAddr>, Option<IpAddr>) {
+    let unbracketed = strip_brackets(host.trim());
+    let host_ip = unbracketed
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical());
+    let normalized_host = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    let dst_ip = dst_ip.map(|ip| ip.to_canonical());
+    (normalized_host, host_ip, dst_ip)
 }
 
 fn strip_brackets(value: &str) -> &str {

@@ -581,3 +581,121 @@ async fn body_rewrites_decompress_chain_and_respect_filters_and_fail_open() {
         5
     );
 }
+
+#[tokio::test]
+async fn jq_body_rewrites_mutate_json_and_skip_non_json_over_h1() {
+    let (cert, key) = generate_cert("jq.test");
+    let origin = spawn_tls_origin(&cert, &key, false, |req| async move {
+        let path = req.uri().path().to_owned();
+        let req_bytes = req.into_body().collect().await.unwrap().to_bytes();
+        match path.as_str() {
+            "/api/feed" => Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json")
+                .body(full_body(format!(
+                    r#"{{"echo":{},"items":[{{"id":1,"ad":true}},{{"id":2,"ad":false}}]}}"#,
+                    String::from_utf8_lossy(&req_bytes)
+                )))
+                .unwrap(),
+            "/api/plain" => Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/plain")
+                .body(full_body("plain-not-json"))
+                .unwrap(),
+            _ => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(full_body("not found"))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    let interceptor = Arc::new(
+        RewriteInterceptor::new(vec![
+            RewriteRuleSpec::new(
+                r"^https://jq\.test/api/feed$",
+                RewriteActionSpec::RequestBodyJq {
+                    expression: ".track = false".to_owned(),
+                    max_body_size: Some(4096),
+                },
+            )
+            .with_id("req-jq"),
+            RewriteRuleSpec::new(
+                r"^https://jq\.test/api/",
+                RewriteActionSpec::ResponseBodyJq {
+                    expression: ".items |= map(select(.ad | not))".to_owned(),
+                    max_body_size: Some(4096),
+                },
+            )
+            .with_id("resp-jq"),
+        ])
+        .unwrap(),
+    );
+    let tls = Arc::new(
+        UpstreamTlsConnector::new(UpstreamTlsConfig {
+            client_fingerprint: Some("none".to_owned()),
+            custom_ca_pems: vec![cert],
+            ..UpstreamTlsConfig::default()
+        })
+        .unwrap(),
+    );
+    let engine = Arc::new(HttpEngine::new(
+        Arc::new(FixedDialer(origin)),
+        tls,
+        Arc::clone(&interceptor) as Arc<dyn Interceptor>,
+    ));
+    let ctx = ConnectionContext {
+        connection_id: 3,
+        client_addr: None,
+        target_host: "jq.test".to_owned(),
+        dst_ip: None,
+        target_port: 443,
+        is_tls: true,
+        sni: Some("jq.test".to_owned()),
+        routing_context: None,
+    };
+
+    let req_body = r#"{"track":true,"q":"hi"}"#;
+    let resp = send_h1(
+        Arc::clone(&engine),
+        ctx.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/feed")
+            .header(HOST, "jq.test")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, req_body.len().to_string())
+            .body(full_body(req_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["echo"]["track"], serde_json::json!(false));
+    assert_eq!(parsed["echo"]["q"], serde_json::json!("hi"));
+    assert_eq!(parsed["items"], serde_json::json!([{"id": 2, "ad": false}]));
+
+    let plain_resp = send_h1(
+        engine,
+        ctx,
+        Request::builder()
+            .uri("/api/plain")
+            .header(HOST, "jq.test")
+            .body(full_body(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    assert_eq!(
+        plain_resp.into_body().collect().await.unwrap().to_bytes(),
+        "plain-not-json"
+    );
+
+    let summaries = interceptor.summaries();
+    assert_eq!(summaries.iter().find(|s| s.id == "req-jq").unwrap().hits, 1);
+    assert_eq!(
+        summaries.iter().find(|s| s.id == "resp-jq").unwrap().hits,
+        1
+    );
+}

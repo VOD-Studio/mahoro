@@ -1083,6 +1083,20 @@ fn compile_rewrite_spec(idx: usize, raw: &RawRewriteRule) -> Result<RewriteRuleS
                 max_body_size: raw.max_body_size,
             }
         }
+        "request-body-jq" => {
+            let expression = require_replace_pattern(&label, raw)?;
+            RewriteActionSpec::RequestBodyJq {
+                expression,
+                max_body_size: raw.max_body_size,
+            }
+        }
+        "response-body-jq" => {
+            let expression = require_replace_pattern(&label, raw)?;
+            RewriteActionSpec::ResponseBodyJq {
+                expression,
+                max_body_size: raw.max_body_size,
+            }
+        }
         "" => {
             return Err(ConfigError::Validation(format!(
                 "{label}: missing required `action`"

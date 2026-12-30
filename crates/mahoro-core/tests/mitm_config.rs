@@ -515,3 +515,116 @@ scripts:
         .is_err()
     );
 }
+
+#[cfg(feature = "mitm-script")]
+#[test]
+fn module_logic_preserves_sibling_groups_targets_and_native_predicates() {
+    use mahoro_common::metadata::Metadata;
+    use mahoro_rules::rule::{RuleMatchHelper, parser::parse_rule_line};
+    use mahoro_script::module::compile_module;
+
+    let module = compile_module(
+        "routing",
+        Some("routing.sgmodule"),
+        r#"[Rule]
+OR,(DOMAIN,a),(DOMAIN,b),REJECT
+AND,((IN-NAME,office),(DOMAIN,ads.test)),REJECT
+AND,(IN-USER,alice),(OR,(DOMAIN,a),(DOMAIN,b),extended-matching),REJECT-NO-DROP,pre-matching
+NOT,(IN-NAME,office),DIRECT
+AND,((DOMAIN,ads.test),(USER-AGENT,*demo*)),REJECT
+"#,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(module.warnings.len(), 1);
+    assert!(module.warnings[0].directive.contains("USER-AGENT"));
+    let rules: Vec<_> = module
+        .rules
+        .iter()
+        .map(|line| parse_rule_line(line, None).unwrap())
+        .collect();
+    let route = |index: usize, host: &str, inbound: &str, user: &str| {
+        let mut metadata = Metadata {
+            host: host.into(),
+            in_name: inbound.into(),
+            in_user: user.into(),
+            ..Default::default()
+        };
+        let (matched, target) =
+            rules[index].matches(&mut metadata, &mut RuleMatchHelper::default());
+        matched.then_some(target)
+    };
+    for host in ["a", "b"] {
+        assert_eq!(route(0, host, "", "").as_deref(), Some("REJECT"));
+        assert_eq!(route(2, host, "", "alice").as_deref(), Some("REJECT"));
+    }
+    assert_eq!(route(0, "c", "", ""), None);
+    assert_eq!(
+        route(1, "ads.test", "office", "").as_deref(),
+        Some("REJECT")
+    );
+    assert_eq!(route(1, "ads.test", "home", ""), None);
+    assert_eq!(route(1, "other.test", "office", ""), None);
+    assert_eq!(route(2, "a", "", "bob"), None);
+    assert_eq!(route(3, "a", "office", ""), None);
+    assert_eq!(route(3, "a", "home", "").as_deref(), Some("DIRECT"));
+}
+
+#[cfg(feature = "mitm-script")]
+#[test]
+fn validates_shadowrocket_srmodule_jq_and_unicode_modules_without_id_collisions() {
+    use mahoro_core::config::{
+        compile_mitm_rules, compiled_module_to_raw_map_locals, compiled_module_to_raw_rewrites,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("moyu.srmodule"),
+        r#"#!name=墨鱼去广告模块
+[MITM]
+hostname = %APPEND% api.moyu.test:8444, 2402:4e00:1200:ed00:0:9089:6dac:96b6
+[Body Rewrite]
+http-response-jq ^https://api\.moyu\.test/feed 'del(.ads)'
+[Script]
+dup.js = type=http-response, pattern=^https://api\.moyu\.test/a, requires-body=1, max-size=0, script-path=https://127.0.0.1:1/dup.js
+dup.js = type=http-response, pattern=^https://api\.moyu\.test/b, requires-body=1, max-size=-1, script-path=https://127.0.0.1:1/dup.js
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("weibo.module"),
+        r#"#!name=微博去广告模块
+[URL Rewrite]
+^https://api\.weibo\.test/ad _ reject-tinygif
+"#,
+    )
+    .unwrap();
+
+    let cfg = parse_and_validate_at(
+        r#"
+modules:
+  - name: 墨鱼去广告模块
+    path: moyu.srmodule
+  - name: 微博去广告模块
+    path: weibo.module
+"#
+        .as_bytes(),
+        home.path(),
+    )
+    .expect("validate chinese srmodule + module");
+    assert_eq!(cfg.modules.len(), 2);
+
+    let mut rewrites = Vec::new();
+    let mut map_locals = Vec::new();
+    for m in &cfg.modules {
+        if let mahoro_core::config::ValidatedModuleSource::Local { compiled, .. } = &m.source {
+            rewrites.extend(compiled_module_to_raw_rewrites(compiled));
+            map_locals.extend(compiled_module_to_raw_map_locals(compiled));
+        }
+    }
+    assert_eq!(rewrites.len(), 2);
+    assert_eq!(rewrites[0].action, "response-body-jq");
+    compile_mitm_rules(&rewrites, &map_locals, 1024 * 1024, None)
+        .expect("merged Chinese modules must compile without rule ID collisions");
+}
