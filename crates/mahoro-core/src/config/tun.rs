@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 
 use super::diagnostic::quote;
-use super::{IpPrefix, listen_address, null_default};
+use super::{IpPrefix, listen_address, null_default, yaml_input};
 
 pub use controller_patch::TunPatch;
 
@@ -48,28 +48,36 @@ fn stack<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawTun {
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub enable: bool,
+    #[serde(deserialize_with = "null_default")]
     pub device: String,
     #[serde(deserialize_with = "stack")]
     pub stack: String,
+    #[serde(deserialize_with = "null_default")]
     pub dns_mode: String,
     #[serde(deserialize_with = "null_default")]
     pub dns_hijack: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub auto_route: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub auto_detect_interface: bool,
     pub mtu: u32,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub gso: bool,
     pub gso_max_size: u32,
     #[serde(deserialize_with = "null_default")]
     pub inet6_address: Vec<String>,
     pub iproute2_table_index: i64,
     pub iproute2_rule_index: i64,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub auto_redirect: bool,
     pub auto_redirect_input_mark: u32,
     pub auto_redirect_output_mark: u32,
     pub auto_redirect_iproute2_fallback_rule_index: i64,
     #[serde(deserialize_with = "null_default")]
     pub loopback_address: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub strict_route: bool,
     #[serde(deserialize_with = "route_prefix_list")]
     pub route_address: Vec<String>,
@@ -109,9 +117,11 @@ pub struct RawTun {
     pub include_mac_address: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub exclude_mac_address: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub endpoint_independent_nat: bool,
     pub udp_timeout: i64,
     pub icmp_timeout: i64,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub disable_icmp_forwarding: bool,
     pub congestion_controller: String,
     pub file_descriptor: i64,
@@ -123,7 +133,9 @@ pub struct RawTun {
     pub inet4_route_exclude_address: Vec<String>,
     #[serde(deserialize_with = "route_prefix_list")]
     pub inet6_route_exclude_address: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::bool_or::<true, _>")]
     pub recvmsgx: bool,
+    #[serde(deserialize_with = "yaml_input::bool_or::<false, _>")]
     pub sendmsgx: bool,
     pub processors_per_channel: i64,
 }

@@ -1,11 +1,10 @@
-//! yaml.v3 decodes listener ports as Go int. The actual listener checks
-//! its socket range at bind time, after configuration testing.
+//! yaml.v3 decodes Go int before the listener or DNS consumer applies its range.
 
 use serde::de::{self, Deserializer, Visitor};
 use std::fmt;
 
-pub(crate) fn listener_port<'de, D: Deserializer<'de>>(input: D) -> Result<isize, D::Error> {
-    input.deserialize_any(Port)
+pub(crate) fn integer<'de, D: Deserializer<'de>>(input: D) -> Result<isize, D::Error> {
+    input.deserialize_any(Integer)
 }
 
 // Unsupported wide integers fall through the Go scalar resolver's float path.
@@ -28,13 +27,13 @@ pub(super) fn from_float(n: f64) -> Option<isize> {
     isize::try_from(signed).ok()
 }
 
-struct Port;
+struct Integer;
 
-impl Visitor<'_> for Port {
+impl Visitor<'_> for Integer {
     type Value = isize;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a listener port integer")
+        f.write_str("an integer")
     }
 
     fn visit_unit<E>(self) -> Result<isize, E> {
@@ -62,6 +61,6 @@ impl Visitor<'_> for Port {
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<isize, E> {
-        from_float(value).ok_or_else(|| E::custom("expected listener port integer"))
+        from_float(value).ok_or_else(|| E::custom("expected integer"))
     }
 }

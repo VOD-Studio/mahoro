@@ -12,11 +12,6 @@ use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAcces
 
 use super::super::diagnostic::quote;
 
-const LEGACY_BOOLEANS: &[&str] = &[
-    "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "on", "On", "ON", "off", "Off",
-    "OFF",
-];
-
 type Entry = (Spanned<String>, Spanned<Value>);
 
 enum Value {
@@ -150,13 +145,13 @@ fn check(input: &str, node: &Spanned<Value>, expected: &str, messages: &mut Stri
                     super::parse_filter_mode(value).map_err(Some)?;
                 }
                 "string" => {}
-                "bool" if *tag == "bool" || LEGACY_BOOLEANS.contains(&value.as_str()) => {}
+                "bool" if *tag == "bool" || super::legacy_bool(value).is_some() => {}
                 "int" if *tag == "int" && value.parse::<isize>().is_ok() => {}
                 "int"
                     if *tag == "float"
                         && value
                             .parse::<f64>()
-                            .is_ok_and(|n| super::port::from_float(n).is_some()) => {}
+                            .is_ok_and(|n| super::integer::from_float(n).is_some()) => {}
                 _ => {
                     let line = node.defined.line();
                     let value = if *tag == "str" {
@@ -231,6 +226,7 @@ fn field_type(parent: &str, key: &str) -> Option<&'static str> {
         ("config.RawConfig", "log-level") => "log.LogLevel",
         ("config.RawConfig", "dns") => "config.RawDNS",
         ("config.RawConfig", "tun") => "config.RawTun",
+        ("config.RawConfig", "sniffer") => "config.RawSniffer",
         ("config.RawConfig", "proxies" | "listeners" | "proxy-groups") => {
             "[]map[string]interface {}"
         }
@@ -280,18 +276,54 @@ fn field_type(parent: &str, key: &str) -> Option<&'static str> {
             | "vmess-config",
         ) => "string",
         ("config.RawTun", "stack") => "constant.TUNStack",
-        ("config.RawTun", "enable" | "auto-route" | "auto-detect-interface" | "auto-redirect") => {
-            "bool"
-        }
+        (
+            "config.RawTun",
+            "enable"
+            | "auto-route"
+            | "auto-detect-interface"
+            | "auto-redirect"
+            | "gso"
+            | "strict-route"
+            | "endpoint-independent-nat"
+            | "disable-icmp-forwarding"
+            | "recvmsgx"
+            | "sendmsgx",
+        ) => "bool",
         ("config.RawTun", "device" | "dns-mode") => "string",
         ("config.RawDNS", "enhanced-mode") => "constant.DNSMode",
         ("config.RawDNS", "fake-ip-filter-mode") => "constant.FilterMode",
         (
             "config.RawDNS",
-            "enable" | "ipv6" | "respect-rules" | "use-hosts" | "fake-ip-disable-mapping",
+            "enable"
+            | "ipv6"
+            | "respect-rules"
+            | "use-hosts"
+            | "use-system-hosts"
+            | "prefer-h3"
+            | "fake-ip-disable-mapping"
+            | "direct-nameserver-follow-policy"
+            | "fallback-lazy-query",
         ) => "bool",
+        ("config.RawDNS", "fake-ip-ttl") => "int",
         ("config.RawDNS", "listen" | "fake-ip-range" | "fake-ip-range6") => "string",
-        ("config.RawDNS", "nameserver" | "default-nameserver" | "fallback") => "[]string",
+        (
+            "config.RawDNS",
+            "nameserver"
+            | "default-nameserver"
+            | "fallback"
+            | "fake-ip-filter"
+            | "direct-nameserver"
+            | "proxy-server-nameserver",
+        ) => "[]string",
+        (
+            "config.RawSniffer",
+            "enable" | "override-destination" | "force-dns-mapping" | "parse-pure-ip",
+        ) => "bool",
+        (
+            "config.RawSniffer",
+            "sniffing" | "force-domain" | "skip-domain" | "skip-src-address" | "skip-dst-address"
+            | "port-whitelist",
+        ) => "[]string",
         _ => return None,
     })
 }
