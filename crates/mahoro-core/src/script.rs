@@ -1,7 +1,7 @@
 //! Host bindings bridging `mahoro-script` to `CacheStore` (`$persistentStore`, ADR-009)
 //! and `TunnelUpstreamDialer` (`$httpClient`, ADR-017 / ADR-018).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +31,7 @@ use crate::config::{
     compiled_module_to_raw_rewrites, compiled_module_to_raw_scripts, validate_scripts,
 };
 use crate::mitm::{TunnelUpstreamDialer, build_upstream_tls_connector};
-use crate::resource::http::MitmAssetLoader;
+use crate::resource::http::{MitmAssetLoader, cache_script_alias};
 use crate::tunnel::Tunnel;
 
 /// [`ScriptStore`] implementation persisted in [`CacheStore`]'s isolated `script_store` table.
@@ -586,15 +586,9 @@ pub async fn resolve_modules_and_scripts(
     let mut module_hosts: BTreeMap<String, String> = BTreeMap::new();
     let mut module_summaries: Vec<ModuleSummary> = Vec::with_capacity(validated_modules.len());
 
-    // First resolve native scripts (including any remote `script-path` URLs), deduplicating
-    // identical `(url, sha256)` fetches across modules that reuse one script across many URLs.
-    let mut fetched_scripts: std::collections::HashMap<(String, Option<String>), String> =
-        std::collections::HashMap::new();
-    let mut resolved_scripts: Vec<ResolvedScript> = Vec::new();
+    let mut scripts = ScriptResolver::default();
     for rule in validated_scripts {
-        let resolved =
-            resolve_single_script(home, &assets, rule, None, &mut fetched_scripts).await?;
-        resolved_scripts.push(resolved);
+        scripts.resolve(home, &assets, rule, None).await?;
     }
 
     let now_unix = SystemTime::now()
@@ -691,18 +685,10 @@ pub async fn resolve_modules_and_scripts(
         let validated_mod_scripts = validate_scripts(&mod_raw_scripts, Some(home))
             .map_err(|e| format!("module {:?}: {e}", module.name))?;
 
-        let mut mod_script_count = 0usize;
         for rule in &validated_mod_scripts {
-            let resolved = resolve_single_script(
-                home,
-                &assets,
-                rule,
-                Some(&module.name),
-                &mut fetched_scripts,
-            )
-            .await?;
-            resolved_scripts.push(resolved);
-            mod_script_count += 1;
+            scripts
+                .resolve(home, &assets, rule, Some(&module.name))
+                .await?;
         }
 
         let rw_count = mod_rewrites.len();
@@ -725,7 +711,7 @@ pub async fn resolve_modules_and_scripts(
             mitm_hostnames: host_count,
             rewrites: rw_count,
             map_locals: ml_count,
-            scripts: mod_script_count,
+            scripts: validated_mod_scripts.len(),
             rules: rule_count,
             warnings: compiled.warnings,
         });
@@ -743,63 +729,66 @@ pub async fn resolve_modules_and_scripts(
         has_module_http_engine_hosts,
         rewrites,
         map_locals,
-        scripts: resolved_scripts,
+        scripts: scripts.resolved,
         rules: module_rules,
         hosts: module_hosts,
         module_registry: Arc::new(ModuleRegistry::new(module_summaries)),
     })
 }
 
-async fn resolve_single_script(
-    home: &Path,
-    assets: &MitmAssetLoader<'_>,
-    rule: &ValidatedScriptRule,
-    module: Option<&str>,
-    fetched_scripts: &mut std::collections::HashMap<(String, Option<String>), String>,
-) -> Result<ResolvedScript, String> {
-    match &rule.source {
-        ValidatedScriptSource::Ready { source_label, code } => Ok(ResolvedScript {
+#[derive(Default)]
+struct ScriptResolver {
+    resolved: Vec<ResolvedScript>,
+    // (URL, pin) -> first resolved script and its verified content digest.
+    fetched: HashMap<(String, Option<String>), (usize, String)>,
+}
+
+impl ScriptResolver {
+    async fn resolve(
+        &mut self,
+        home: &Path,
+        assets: &MitmAssetLoader<'_>,
+        rule: &ValidatedScriptRule,
+        module: Option<&str>,
+    ) -> Result<(), String> {
+        let (source_label, code) = match &rule.source {
+            ValidatedScriptSource::Ready { source_label, code } => (source_label, code.clone()),
+            ValidatedScriptSource::Remote { url, sha256 } => {
+                let path = home
+                    .join("scripts")
+                    .join(format!("{}.js", sanitize_cache_stem(&rule.name)));
+                let bytes = match self.fetched.entry((url.clone(), sha256.clone())) {
+                    Entry::Occupied(entry) => {
+                        let (index, digest) = entry.get();
+                        cache_script_alias(&path, &self.resolved[*index].code, digest)
+                            .await
+                            .map_err(|e| format!("script {:?}: {e}", rule.name))?
+                    }
+                    Entry::Vacant(entry) => {
+                        let (bytes, digest) = assets
+                            .fetch(url, &path, sha256.as_deref(), MAX_REMOTE_MITM_ASSET_BYTES)
+                            .await
+                            .map_err(|e| format!("script {:?}: {e}", rule.name))?;
+                        entry.insert((self.resolved.len(), digest));
+                        bytes
+                    }
+                };
+                let code = String::from_utf8(bytes).map_err(|e| {
+                    format!(
+                        "script {:?}: remote payload is not valid UTF-8: {e}",
+                        rule.name
+                    )
+                })?;
+                (url, code)
+            }
+        };
+        self.resolved.push(ResolvedScript {
             rule: rule.clone(),
             source_label: source_label.clone(),
             module: module.map(str::to_owned),
-            code: code.clone(),
-        }),
-        ValidatedScriptSource::Remote { url, sha256 } => {
-            let dedup_key = (url.clone(), sha256.clone());
-            if let Some(cached_code) = fetched_scripts.get(&dedup_key) {
-                return Ok(ResolvedScript {
-                    rule: rule.clone(),
-                    source_label: url.clone(),
-                    module: module.map(str::to_owned),
-                    code: cached_code.clone(),
-                });
-            }
-            let cache_path = home
-                .join("scripts")
-                .join(format!("{}.js", sanitize_cache_stem(&rule.name)));
-            let (bytes, _) = assets
-                .fetch(
-                    url,
-                    &cache_path,
-                    sha256.as_deref(),
-                    MAX_REMOTE_MITM_ASSET_BYTES,
-                )
-                .await
-                .map_err(|e| format!("script {:?}: {e}", rule.name))?;
-            let code = String::from_utf8(bytes).map_err(|e| {
-                format!(
-                    "script {:?}: remote payload is not valid UTF-8: {e}",
-                    rule.name
-                )
-            })?;
-            fetched_scripts.insert(dedup_key, code.clone());
-            Ok(ResolvedScript {
-                rule: rule.clone(),
-                source_label: url.clone(),
-                module: module.map(str::to_owned),
-                code,
-            })
-        }
+            code,
+        });
+        Ok(())
     }
 }
 

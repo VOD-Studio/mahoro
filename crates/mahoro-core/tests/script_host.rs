@@ -501,8 +501,15 @@ async fn resolve_modules_deduplicates_remote_script_fetches_and_isolates_unicode
     });
 
     let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("cache.db");
+    let cache = Arc::new(CacheStore::open(&db_path).unwrap());
     let yaml = format!(
-        "modules:\n\
+        "scripts:\n\
+         \x20 - name: first\n\
+         \x20   type: http-response\n\
+         \x20   match: ^https://first.test/\n\
+         \x20   script-path: http://{addr}/shared.js\n\
+         modules:\n\
          \x20 - name: 墨鱼去广告模块\n\
          \x20   url: http://{addr}/moyu.srmodule\n\
          \x20 - name: 微博去广告模块\n\
@@ -525,13 +532,13 @@ async fn resolve_modules_deduplicates_remote_script_fetches_and_isolates_unicode
         &validated.modules,
         &validated.scripts,
         &tunnel,
-        None,
+        Some(&cache),
         MitmAssetPolicy::Revalidate,
     )
     .await
     .expect("resolve remote chinese srmodule + module");
 
-    assert_eq!(bundle.scripts.len(), 3);
+    assert_eq!(bundle.scripts.len(), 4);
     assert_eq!(
         script_hits.load(Ordering::SeqCst),
         1,
@@ -553,5 +560,28 @@ async fn resolve_modules_deduplicates_remote_script_fetches_and_isolates_unicode
     assert!(cached.iter().any(|f| f.ends_with(".srmodule")));
     assert!(cached.iter().any(|f| f.ends_with(".module")));
 
+    // Restart without the first rule and with no time left to download anything.
     server.abort();
+    drop(cache);
+    let cache = Arc::new(CacheStore::open(&db_path).unwrap());
+    let mut raw = validated.raw;
+    raw.scripts.clear();
+    let offline = resolve_modules_and_scripts(
+        home.path(),
+        &raw,
+        &validated.modules,
+        &[],
+        &tunnel,
+        Some(&cache),
+        MitmAssetPolicy::PreferCache {
+            deadline: tokio::time::Instant::now(),
+        },
+    )
+    .await
+    .expect("each remaining module script must have an independently usable cache");
+    assert_eq!(offline.scripts.len(), 3);
+    for (script, original) in offline.scripts.iter().zip(&bundle.scripts[1..]) {
+        assert_eq!(script.rule.name, original.rule.name);
+        assert_eq!(script.code, "$done({});");
+    }
 }

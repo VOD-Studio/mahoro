@@ -666,15 +666,7 @@ impl MitmAssetLoader<'_> {
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         let actual = hex::encode(hash);
         verify_sha256(source_url, &actual, expected_sha256)?;
-        let path = cache_path.to_owned();
-        let (temporary, bytes) = tokio::task::spawn_blocking(move || {
-            stage_asset(&path, &bytes).map(|temporary| (temporary, bytes))
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        temporary
-            .persist(cache_path)
-            .map_err(|error| format!("persist {}: {error}", cache_path.display()))?;
+        let bytes = persist_mitm_asset(cache_path, bytes).await?;
         // ETag 只控制条件请求；没有 ETag 时也要记住 URL 与内容的对应关系。
         if let Some(cache) = self.cache {
             let metadata = EtagWithHash {
@@ -691,6 +683,34 @@ impl MitmAssetLoader<'_> {
         }
         Ok((bytes, actual))
     }
+}
+
+// Downloads are shared by source, but cold starts look up each rule by name.
+// Reuse an identical file without rewriting it, even on a read-only cache hit.
+#[cfg(feature = "mitm-script")]
+pub(crate) async fn cache_script_alias(
+    path: &Path,
+    code: &str,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some((bytes, _)) = read_mitm_asset(path, code.len() as u64, Some(digest), None).await {
+        return Ok(bytes);
+    }
+    persist_mitm_asset(path, code.as_bytes().to_vec()).await
+}
+
+#[cfg(feature = "mitm-script")]
+async fn persist_mitm_asset(cache_path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let path = cache_path.to_owned();
+    let (temporary, bytes) = tokio::task::spawn_blocking(move || {
+        stage_asset(&path, &bytes).map(|temporary| (temporary, bytes))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    temporary
+        .persist(cache_path)
+        .map_err(|error| format!("persist {}: {error}", cache_path.display()))?;
+    Ok(bytes)
 }
 
 #[cfg(feature = "mitm-script")]
