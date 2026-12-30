@@ -84,15 +84,17 @@ pub(super) async fn measure(
     // 连接和请求归同一个 future 所有，丢弃测速时同步释放套接字。
     let requests = async {
         let mut status = read_status(&mut sender, request()?, request_deadline).await?;
-        let mut start = cold_start;
-        if unified {
+        // 不支持复用的服务器可以沿用首轮结果，但不能把第二轮的等待算进首轮延迟。
+        let mut elapsed = cold_start.elapsed();
+        if unified && !sender.is_closed() {
             let warm_start = Instant::now();
             let warm_deadline = deadline.min(warm_start + REQUEST_TIMEOUT);
             match read_status(&mut sender, request()?, warm_deadline).await {
                 Ok(warm_status) => {
-                    start = warm_start;
+                    elapsed = warm_start.elapsed();
                     status = warm_status;
                 }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
                 Err(error) if !use_tls => {
                     context.log(LogLevel::Error, || {
                         format!(
@@ -107,7 +109,7 @@ pub(super) async fn measure(
                 Err(_) => {}
             }
         }
-        Ok((status, (start.elapsed().as_millis() as u16).max(1)))
+        Ok((status, (elapsed.as_millis() as u16).max(1)))
     };
     tokio::pin!(requests);
     tokio::select! {
