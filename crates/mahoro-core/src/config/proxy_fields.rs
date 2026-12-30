@@ -76,8 +76,15 @@ pub(super) fn prepare(proxy: &mut IndexMap<String, DynValue>) -> Result<(), Stri
         };
         updates.push((key, normalized));
     }
-    if kind == "zerotier" {
-        mahoro_outbound::outbound::zerotier_field_errors(&fields, &mut errors);
+    // `udp` belongs to individual protocol structs, not the embedded BasicOption.
+    match kind.as_str() {
+        "zerotier" => mahoro_outbound::outbound::zerotier_field_errors(&fields, &mut errors),
+        "socks5" | "ss" | "ssr" | "vmess" | "vless" | "trojan" | "snell" | "anytls"
+        | "gost-relay" | "trusttunnel" | "wireguard" | "easytier" | "masque" | "tailscale"
+        | "naive" | "openvpn" => {
+            collect_error(&mut errors, decode_flag(&fields, "udp", false));
+        }
+        _ => {}
     }
     for key in [
         "tfo",
@@ -160,6 +167,23 @@ mod tests {
             let mut proxy = mahoro_common::yaml::from_str(text).unwrap();
             assert_eq!(prepare(&mut proxy).unwrap_err(), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn udp_errors_follow_protocol_fields_and_precede_basic_options() {
+        let mut proxy = mahoro_common::yaml::from_str(
+            "{type: socks5, server: false, port: 1080, UDP: true, udp: '1', tfo: []}",
+        )
+        .unwrap();
+        assert_eq!(
+            prepare(&mut proxy).unwrap_err(),
+            concat!(
+                "'server' expected type 'string', got unconvertible type 'bool',",
+                "'udp' expected type 'bool', got unconvertible type 'string',",
+                "'tfo' expected type 'bool', got unconvertible type '[]interface {}',",
+                "'' has unset fields: name",
+            )
+        );
     }
 
     #[test]

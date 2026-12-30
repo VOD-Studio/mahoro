@@ -305,6 +305,38 @@ async fn direct_reject_socks5_and_url_test_work_end_to_end() {
 }
 
 #[test]
+fn socks5_udp_uses_the_typed_option_even_without_static_validation() {
+    let mut map: IndexMap<String, DynValue> = mahoro_common::yaml::from_str(
+        "{name: local, type: socks5, server: 127.0.0.1, port: 1080, UDP: true}",
+    )
+    .unwrap();
+    assert!(parse_proxy(&map).unwrap().support_udp());
+    for (value, enabled) in [
+        (DynValue::Int(-1), true),
+        (DynValue::Uint(u64::MAX), true),
+        (DynValue::Int(0), false),
+        (DynValue::Null, false),
+    ] {
+        map.insert("udp".into(), value);
+        assert_eq!(parse_proxy(&map).unwrap().support_udp(), enabled);
+    }
+    for (value, kind) in [
+        (DynValue::String("true".into()), "string"),
+        (DynValue::Float(1.0), "float64"),
+        (DynValue::Seq(vec![]), "[]interface {}"),
+        (DynValue::Map(IndexMap::new()), "map[string]interface {}"),
+    ] {
+        map.insert("udp".into(), value);
+        assert_eq!(
+            parse_proxy(&map).err().unwrap(),
+            format!("'udp' expected type 'bool', got unconvertible type '{kind}'")
+        );
+    }
+    map.insert("type".into(), DynValue::String("http".into()));
+    assert!(!parse_proxy(&map).unwrap().support_udp());
+}
+
+#[test]
 fn parses_yaml_proxy_mappings() {
     let mut map = IndexMap::new();
     map.insert("name".into(), DynValue::String("hk-ss".into()));
