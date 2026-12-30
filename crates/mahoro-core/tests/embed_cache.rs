@@ -3,7 +3,9 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use mahoro_core::cache::{CacheStore, DEFAULT_CACHE_FILENAME, EtagWithHash, STORAGE_SIZE_LIMIT};
+use mahoro_core::cache::{
+    CacheError, CacheStore, DEFAULT_CACHE_FILENAME, EtagWithHash, STORAGE_SIZE_LIMIT,
+};
 use mahoro_core::config::parse_and_validate_at;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -135,7 +137,11 @@ fn isolated_disk_cache_does_not_replace_an_unreadable_database() {
     let path = dir.path().join(DEFAULT_CACHE_FILENAME);
     let bytes = b"unrecognized cache format";
     std::fs::write(&path, bytes).unwrap();
-    assert!(CacheStore::open_without_selections(&path).is_err());
+    let err = CacheStore::open_without_selections(&path).unwrap_err();
+    assert!(
+        matches!(err, CacheError::Corrupt(_)),
+        "unexpected error: {err}"
+    );
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 

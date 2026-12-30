@@ -69,6 +69,8 @@ const TABLE_SCRIPT_STORE: TableDefinition<&str, &str> = TableDefinition::new("sc
 pub enum CacheError {
     /// Underlying `redb` database error.
     Db(String),
+    /// Existing database file failed `redb` header or integrity validation.
+    Corrupt(String),
     /// Filesystem I/O error while preparing or recovering the database file.
     Io(std::io::Error),
     /// Key or payload exceeded mihomo `/storage` size constraints.
@@ -78,7 +80,7 @@ pub enum CacheError {
 impl fmt::Display for CacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Db(msg) => write!(f, "cache database error: {msg}"),
+            Self::Db(msg) | Self::Corrupt(msg) => write!(f, "cache database error: {msg}"),
             Self::Io(err) => write!(f, "cache I/O error: {err}"),
             Self::LimitExceeded(msg) => write!(f, "cache limit exceeded: {msg}"),
         }
@@ -295,6 +297,7 @@ impl CacheStore {
                 Self::create_disk_db(path)
                     .map_err(|err| CacheError::Db(format!("recreate {}: {err}", path.display())))?
             }
+            Err(err) if Self::corrupt(&err) => return Err(CacheError::Corrupt(err.to_string())),
             Err(err) => return Err(CacheError::Db(err.to_string())),
         };
         Self::initialize(db, Some(path.to_path_buf()), store_selected)
